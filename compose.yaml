@@ -1,0 +1,34 @@
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: stowpot
+      POSTGRES_USER: stowpot
+      POSTGRES_PASSWORD: ${STOWPOT_POSTGRES_PASSWORD:?Set a database password in .env}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "stowpot", "-d", "stowpot"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+  stowpot:
+    build: .
+    environment:
+      PGHOST: postgres
+      PGDATABASE: stowpot
+      PGUSER: stowpot
+      PGPASSWORD: ${STOWPOT_POSTGRES_PASSWORD:?Set a database password in .env}
+      STOWPOT_LISTEN: 0.0.0.0:8080
+      STOWPOT_STORAGE_LOCATIONS: '{"default":"/var/lib/stowpot/assets"}'
+    volumes:
+      - assets_data:/var/lib/stowpot/assets
+    ports:
+      - "127.0.0.1:${STOWPOT_PORT:-8080}:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  postgres_data:
+  assets_data:

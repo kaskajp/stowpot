@@ -1,0 +1,658 @@
+openapi: 3.1.0
+info:
+  title: Stowpot API
+  version: 0.1.0
+security:
+  - workspaceToken: []
+paths:
+  /healthz:
+    get:
+      operationId: checkReadiness
+      security: []
+      responses:
+        '200':
+          description: The database is ready.
+        '503':
+          description: The database is unavailable.
+  /v1/items:
+    get:
+      operationId: listItems
+      summary: List or search shared CMS items
+      parameters:
+        - in: query
+          name: cursor
+          description: The next_cursor from a previous page of the same search.
+          schema: { type: string, format: uuid }
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+        - in: query
+          name: q
+          description: Web-style search of current titles, tags, and content.
+          schema: { type: string, maxLength: 512 }
+        - in: query
+          name: content_type_id
+          description: Limit results to items assigned to this content type.
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: An item page in descending item ID order.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ItemPage' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+    post:
+      operationId: createItem
+      summary: Capture a Markdown note or a typed or untyped JSON item
+      description: Requires write access. A typed item selects an explicit content type and schema version. Reusing the key with the same item returns its original revision.
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          schema: { type: string, minLength: 1, maxLength: 128, pattern: '^[!-~]+$' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ItemInput' }
+      responses:
+        '201':
+          description: A new item.
+          headers:
+            Location:
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Item' }
+        '200':
+          description: The result of an earlier request with the same idempotency key.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Item' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '413': { $ref: '#/components/responses/Error' }
+        '415': { $ref: '#/components/responses/Error' }
+  /v1/items/{id}:
+    parameters:
+      - in: path
+        name: id
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      operationId: getItem
+      summary: Fetch the current item revision or a specific earlier revision
+      parameters:
+        - in: query
+          name: revision
+          schema: { type: integer, minimum: 1 }
+      responses:
+        '200':
+          description: The requested item revision.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Item' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+    put:
+      operationId: reviseItem
+      summary: Replace the current item content with a new revision
+      description: Requires write access and the current revision number. Omit content_type to preserve the assignment, pass a type and version to change it, or pass null to clear it. Earlier revisions remain stored.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [expected_revision, item]
+              properties:
+                expected_revision: { type: integer, minimum: 1 }
+                item: { $ref: '#/components/schemas/ItemInput' }
+      responses:
+        '200':
+          description: The new item revision.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Item' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '413': { $ref: '#/components/responses/Error' }
+        '415': { $ref: '#/components/responses/Error' }
+  /v1/items/{id}/assets:
+    parameters:
+      - { $ref: '#/components/parameters/ResourceId' }
+    get:
+      operationId: listItemAssets
+      summary: List asset metadata for an item
+      parameters:
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/Limit' }
+      responses:
+        '200':
+          description: A page of assets.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/Asset' }
+                  next_cursor: { type: [string, 'null'], format: uuid }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+    post:
+      operationId: beginAssetUpload
+      summary: Associate a resumable upload with an item
+      description: Requires item editing permission. Reusing the key with the same metadata returns current upload progress.
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          schema: { type: string, minLength: 1, maxLength: 128, pattern: '^[!-~]+$' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [filename, size_bytes]
+              properties:
+                filename: { type: string, minLength: 1, maxLength: 255 }
+                size_bytes: { type: integer, format: int64, minimum: 0 }
+                storage_location: { type: string, default: default }
+      responses:
+        '201':
+          description: A new asset upload.
+          headers:
+            Location:
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Asset' }
+        '200':
+          description: The existing upload and its current status.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Asset' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '413': { $ref: '#/components/responses/Error' }
+        '415': { $ref: '#/components/responses/Error' }
+  /v1/assets/{id}:
+    parameters:
+      - { $ref: '#/components/parameters/ResourceId' }
+    get:
+      operationId: getAsset
+      summary: Get asset metadata, upload progress, and quarantine status
+      responses:
+        '200':
+          description: Current asset metadata.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Asset' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+    patch:
+      operationId: uploadAssetChunk
+      summary: Append a chunk at the committed upload offset
+      description: Requires item editing permission. Append up to 8 MiB per request. Completing the declared size moves the asset to quarantine.
+      parameters:
+        - in: header
+          name: Upload-Offset
+          required: true
+          schema: { type: integer, format: int64, minimum: 0 }
+        - in: header
+          name: Upload-SHA256
+          description: Optional hexadecimal digest of this chunk.
+          schema: { type: string, pattern: '^[0-9a-fA-F]{64}$' }
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema: { type: string, format: binary }
+      responses:
+        '200':
+          description: The chunk is durably stored and the new offset is committed.
+          headers:
+            Upload-Offset:
+              schema: { type: integer, format: int64, minimum: 0 }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Asset' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '408': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '413': { $ref: '#/components/responses/Error' }
+        '415': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+        '507': { $ref: '#/components/responses/Error' }
+  /v1/storage-locations:
+    get:
+      operationId: listStorageLocations
+      summary: List configured storage names for uploads
+      responses:
+        '200':
+          description: Names and default designation of the available configuration entries.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [locations]
+                properties:
+                  locations:
+                    type: array
+                    items:
+                      type: object
+                      required: [name, default]
+                      properties:
+                        name: { type: string }
+                        default: { type: boolean }
+        '401': { $ref: '#/components/responses/Error' }
+  /v1/content-types:
+    get:
+      operationId: listContentTypes
+      summary: List shared content types
+      parameters:
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/Limit' }
+      responses:
+        '200':
+          description: A page of content type summaries.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/ContentTypeSummary' }
+                  next_cursor: { type: [string, 'null'], format: uuid }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+    post:
+      operationId: createContentType
+      summary: Create the first schema version of a content type
+      description: Requires content type management permission.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TypeInput' }
+      responses:
+        '201':
+          description: The new content type.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ContentType' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '413': { $ref: '#/components/responses/Error' }
+        '415': { $ref: '#/components/responses/Error' }
+  /v1/content-types/{id}:
+    parameters:
+      - { $ref: '#/components/parameters/ResourceId' }
+    get:
+      operationId: getContentType
+      summary: Fetch the current field schema or a specific earlier version
+      parameters:
+        - in: query
+          name: version
+          schema: { type: integer, minimum: 1 }
+      responses:
+        '200':
+          description: The content type.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ContentType' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+    put:
+      operationId: reviseContentType
+      summary: Create a new field schema version
+      description: Requires content type management permission. Items keep their assigned schema version until explicitly updated.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [expected_version, schema]
+              properties:
+                expected_version: { type: integer, minimum: 1 }
+                schema: { $ref: '#/components/schemas/TypeInput' }
+      responses:
+        '200':
+          description: The new content type version.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ContentType' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '413': { $ref: '#/components/responses/Error' }
+        '415': { $ref: '#/components/responses/Error' }
+  /v1/users:
+    get:
+      operationId: listUsers
+      summary: List CMS users
+      description: Requires an administrator credential.
+      parameters:
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/Limit' }
+      responses:
+        '200':
+          description: A page of CMS users.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/User' }
+                  next_cursor: { type: [string, 'null'], format: uuid }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+    post:
+      operationId: createUser
+      summary: Create an administrator or user in the shared CMS
+      description: Requires an administrator credential. New users default to read-only access. Issue an access token separately.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name, role]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 120 }
+                role: { $ref: '#/components/schemas/UserRole' }
+                permissions: { $ref: '#/components/schemas/Permissions' }
+      responses:
+        '201':
+          description: The new user. Administrator permissions are fixed.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/User' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+  /v1/users/{id}:
+    parameters:
+      - { $ref: '#/components/parameters/ResourceId' }
+    get:
+      operationId: getUser
+      summary: Read a user's current access
+      description: Requires an administrator credential.
+      responses:
+        '200':
+          description: The user.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/User' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /v1/users/{id}/access:
+    parameters:
+      - { $ref: '#/components/parameters/ResourceId' }
+    put:
+      operationId: updateUserAccess
+      summary: Set a regular user's access
+      description: Requires an administrator credential. Scope restrictions on previously issued tokens continue to apply.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [active, permissions]
+              properties:
+                active: { type: boolean }
+                permissions: { $ref: '#/components/schemas/Permissions' }
+      responses:
+        '200':
+          description: The user's updated access.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/User' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /v1/users/{id}/tokens:
+    parameters:
+      - { $ref: '#/components/parameters/ResourceId' }
+    post:
+      operationId: issueToken
+      summary: Issue a scoped credential for an active user
+      description: Requires an administrator credential. The scope limits the user's effective permissions. The secret is returned once.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [scope]
+              properties:
+                scope:
+                  type: string
+                  enum: [read, write, manage_types, write_and_manage_types, admin]
+      responses:
+        '201':
+          description: The credential.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [user_id, token_id, token]
+                properties:
+                  user_id: { type: string, format: uuid }
+                  token_id: { type: string, format: uuid }
+                  token: { type: string }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /v1/tokens/{id}:
+    parameters:
+      - { $ref: '#/components/parameters/ResourceId' }
+    delete:
+      operationId: revokeToken
+      summary: Revoke a credential by ID
+      description: Requires an administrator credential.
+      responses:
+        '204':
+          description: The credential was revoked.
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+components:
+  parameters:
+    ResourceId: { in: path, name: id, required: true, schema: { type: string, format: uuid } }
+    Cursor: { in: query, name: cursor, schema: { type: string, format: uuid } }
+    Limit: { in: query, name: limit, schema: { type: integer, minimum: 1, maximum: 100, default: 50 } }
+  securitySchemes:
+    workspaceToken:
+      type: http
+      scheme: bearer
+  responses:
+    Error:
+      description: A request or service error.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error]
+            properties:
+              error:
+                type: object
+                required: [code, message]
+                properties:
+                  code: { type: string }
+                  message: { type: string }
+                  field: { type: string, description: The field key for an invalid_field error. }
+                  uploaded_bytes: { type: integer, format: int64, description: The current committed offset for an upload_offset error. }
+  schemas:
+    ItemInput:
+      type: object
+      additionalProperties: false
+      required: [title, content]
+      properties:
+        title: { type: string, minLength: 1, maxLength: 200 }
+        content: { $ref: '#/components/schemas/Content' }
+        content_type: { $ref: '#/components/schemas/ItemType' }
+        tags: { $ref: '#/components/schemas/Tags' }
+    ItemType:
+      description: A typed item uses a JSON object whose values match the assigned schema. A null value means the item has no content type.
+      type: [object, 'null']
+      additionalProperties: false
+      required: [id, version]
+      properties:
+        id: { type: string, format: uuid }
+        version: { type: integer, minimum: 1 }
+    Content:
+      description: The serialized content object may contain up to 32 KiB.
+      oneOf:
+        - type: object
+          required: [format, value]
+          properties:
+            format: { const: markdown }
+            value: { type: string }
+        - type: object
+          required: [format, value]
+          properties:
+            format: { const: json }
+            value: {}
+    Tags:
+      type: array
+      maxItems: 32
+      items: { type: string, minLength: 1, maxLength: 80 }
+    ItemSummary:
+      type: object
+      required: [id, revision, created_at, updated_at, title, tags, content_type]
+      properties:
+        id: { type: string, format: uuid }
+        revision: { type: integer, minimum: 1 }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        title: { type: string }
+        tags: { $ref: '#/components/schemas/Tags' }
+        content_type: { $ref: '#/components/schemas/ItemType' }
+    Item:
+      allOf:
+        - $ref: '#/components/schemas/ItemSummary'
+        - type: object
+          required: [content]
+          properties:
+            content: { $ref: '#/components/schemas/Content' }
+    ItemPage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/ItemSummary' }
+        next_cursor: { type: [string, 'null'], format: uuid }
+    UserRole:
+      type: string
+      enum: [admin, user]
+    Permissions:
+      type: object
+      additionalProperties: false
+      required: [edit_items, manage_content_types]
+      properties:
+        edit_items: { type: boolean }
+        manage_content_types: { type: boolean }
+    User:
+      type: object
+      required: [id, name, role, active, permissions]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        role: { $ref: '#/components/schemas/UserRole' }
+        active: { type: boolean }
+        permissions: { $ref: '#/components/schemas/Permissions' }
+    Field:
+      type: object
+      additionalProperties: false
+      required: [key, type]
+      properties:
+        key: { type: string, pattern: '^[A-Za-z][A-Za-z0-9_]{0,63}$' }
+        type: { type: string, enum: [text, number, boolean, choice, reference] }
+        required: { type: boolean, default: false }
+        choices:
+          description: Choices are required for a choice field.
+          type: array
+          maxItems: 100
+          uniqueItems: true
+          items: { type: string, minLength: 1, maxLength: 120 }
+    Fields:
+      type: array
+      maxItems: 64
+      items: { $ref: '#/components/schemas/Field' }
+    TypeInput:
+      type: object
+      additionalProperties: false
+      required: [name, fields]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 120 }
+        fields: { $ref: '#/components/schemas/Fields' }
+    ContentTypeSummary:
+      type: object
+      required: [id, name, version, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        version: { type: integer, minimum: 1 }
+        created_at: { type: string, format: date-time }
+    ContentType:
+      allOf:
+        - $ref: '#/components/schemas/ContentTypeSummary'
+        - type: object
+          required: [fields]
+          properties:
+            fields: { $ref: '#/components/schemas/Fields' }
+    Asset:
+      type: object
+      required: [id, item_id, storage_location, filename, size_bytes, uploaded_bytes, status, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        item_id: { type: string, format: uuid }
+        storage_location: { type: string }
+        filename: { type: string }
+        size_bytes: { type: integer, format: int64, minimum: 0 }
+        uploaded_bytes: { type: integer, format: int64, minimum: 0 }
+        status: { type: string, enum: [uploading, quarantined] }
+        created_at: { type: string, format: date-time }

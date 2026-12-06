@@ -2,8 +2,9 @@ use crate::{
     credentials::Principal,
     error::Error,
     idempotency::validate_idempotency_key,
-    ids::{AssetId, ItemId},
+    ids::{AssetId, AssetSeriesId, ItemId},
     pagination::{Page, PageQuery, page_limit},
+    scan::ScanFailure,
     storage::{MAX_CHUNK_BYTES, Storage},
 };
 use axum::body::Body;
@@ -26,28 +27,38 @@ const CHUNK_TIMEOUT: Duration = Duration::from_secs(60);
 #[derive(Clone, Copy, Eq, JsonSchema, PartialEq, Serialize, sqlx::Type)]
 #[serde(rename_all = "snake_case")]
 #[sqlx(type_name = "stowpot_asset_status", rename_all = "snake_case")]
-enum Status {
+pub(crate) enum Status {
     Uploading,
     Quarantined,
+    Ready,
+    Rejected,
+    ScanFailed,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AssetInput {
-    filename: String,
-    size_bytes: i64,
-    storage_location: Option<String>,
+    pub(crate) filename: String,
+    pub(crate) size_bytes: i64,
+    pub(crate) storage_location: Option<String>,
 }
 
 #[derive(FromRow, JsonSchema, Serialize)]
 pub(crate) struct Asset {
     pub(crate) id: AssetId,
-    item_id: ItemId,
-    storage_location: String,
-    filename: String,
-    size_bytes: i64,
+    pub(crate) item_id: ItemId,
+    pub(crate) series_id: AssetSeriesId,
+    pub(crate) version: i32,
+    pub(crate) is_current: bool,
+    pub(crate) storage_location: String,
+    pub(crate) filename: String,
+    pub(crate) size_bytes: i64,
     pub(crate) uploaded_bytes: i64,
-    status: Status,
+    pub(crate) status: Status,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scan_failure: Option<ScanFailure>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sha256: Option<String>,
     created_at: DateTime<Utc>,
 }
 
@@ -73,26 +84,15 @@ pub(crate) async fn create(
     key: Option<&str>,
 ) -> Result<CreateOutcome, Error> {
     principal.require_write()?;
-    let filename = input.filename.trim();
-    if filename.is_empty()
-        || matches!(filename, "." | "..")
-        || filename.chars().count() > 255
-        || filename
-            .chars()
-            .any(|character| character.is_control() || matches!(character, '/' | '\\'))
-    {
-        return Err(Error::Invalid(
-            "filename must be a single name of 1 to 255 characters",
-        ));
-    }
+    let filename = validate_filename(&input.filename)?;
     let location = storage.select(input.storage_location.as_deref(), input.size_bytes)?;
     let key = validate_idempotency_key(key)?;
     let asset: Option<Asset> = sqlx::query_as(
-        "INSERT INTO assets (workspace_id, id, item_id, storage_location, filename, size_bytes, creation_key)
-         SELECT workspace_id, $3, id, $4, $5, $6, $7
+        "INSERT INTO assets (workspace_id, id, item_id, storage_location, filename, size_bytes, creation_key, series_id)
+         SELECT workspace_id, $3, id, $4, $5, $6, $7, $8
          FROM items WHERE workspace_id = $1 AND id = $2
          ON CONFLICT (workspace_id, item_id, creation_key) DO NOTHING
-         RETURNING id, item_id, storage_location, filename, size_bytes, uploaded_bytes, status, created_at",
+         RETURNING id, item_id, series_id, version, is_current, storage_location, filename, size_bytes, uploaded_bytes, status, scan_failure, encode(sha256, 'hex') AS sha256, created_at",
     )
     .bind(principal.workspace_id)
     .bind(item_id)
@@ -101,6 +101,7 @@ pub(crate) async fn create(
     .bind(filename)
     .bind(input.size_bytes)
     .bind(key)
+    .bind(AssetSeriesId::generate())
     .fetch_optional(pool)
     .await?;
     if let Some(asset) = asset {
@@ -110,8 +111,8 @@ pub(crate) async fn create(
         return Err(Error::NotFound);
     };
     let asset: Asset = sqlx::query_as(
-        "SELECT id, item_id, storage_location, filename, size_bytes, uploaded_bytes, status, created_at
-         FROM assets WHERE workspace_id = $1 AND item_id = $2 AND creation_key = $3",
+        "SELECT id, item_id, series_id, version, is_current, storage_location, filename, size_bytes, uploaded_bytes, status, scan_failure, encode(sha256, 'hex') AS sha256, created_at
+         FROM assets WHERE workspace_id = $1 AND item_id = $2 AND creation_key = $3 AND trashed_at IS NULL",
     )
     .bind(principal.workspace_id)
     .bind(item_id)
@@ -132,8 +133,8 @@ pub(crate) async fn create(
 
 pub(crate) async fn get(pool: &PgPool, principal: Principal, id: AssetId) -> Result<Asset, Error> {
     sqlx::query_as(
-        "SELECT id, item_id, storage_location, filename, size_bytes, uploaded_bytes, status, created_at
-         FROM assets WHERE workspace_id = $1 AND id = $2",
+        "SELECT id, item_id, series_id, version, is_current, storage_location, filename, size_bytes, uploaded_bytes, status, scan_failure, encode(sha256, 'hex') AS sha256, created_at
+         FROM assets WHERE workspace_id = $1 AND id = $2 AND trashed_at IS NULL",
     )
     .bind(principal.workspace_id)
     .bind(id)
@@ -150,8 +151,8 @@ pub(crate) async fn list(
 ) -> Result<Page<Asset, AssetId>, Error> {
     let limit = page_limit(page.limit)?;
     let assets = sqlx::query_as(
-        "SELECT id, item_id, storage_location, filename, size_bytes, uploaded_bytes, status, created_at
-         FROM assets WHERE workspace_id = $1 AND item_id = $2 AND id < $3 ORDER BY id DESC LIMIT $4",
+        "SELECT id, item_id, series_id, version, is_current, storage_location, filename, size_bytes, uploaded_bytes, status, scan_failure, encode(sha256, 'hex') AS sha256, created_at
+         FROM assets WHERE workspace_id = $1 AND item_id = $2 AND trashed_at IS NULL AND is_current AND id < $3 ORDER BY id DESC LIMIT $4",
     )
     .bind(principal.workspace_id)
     .bind(item_id)
@@ -160,6 +161,31 @@ pub(crate) async fn list(
     .fetch_all(pool)
     .await?;
     Ok(Page::from_rows(assets, limit, |asset: &Asset| asset.id))
+}
+
+pub(crate) async fn retry_scan(
+    pool: &PgPool,
+    principal: Principal,
+    id: AssetId,
+) -> Result<Asset, Error> {
+    principal.require_admin()?;
+    let asset = sqlx::query_as(
+        "UPDATE assets SET status = 'quarantined', scan_attempts = 0, scan_after = now(),
+                           scan_failure = NULL
+         WHERE workspace_id = $1 AND id = $2 AND status = 'scan_failed' AND trashed_at IS NULL
+         RETURNING id, item_id, series_id, version, is_current, storage_location, filename, size_bytes, uploaded_bytes,
+                   status, scan_failure, encode(sha256, 'hex') AS sha256, created_at",
+    )
+    .bind(principal.workspace_id)
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    if let Some(asset) = asset {
+        tracing::info!(actor_id = %principal.user_id, asset_id = %id, "asset scan requeued");
+        return Ok(asset);
+    }
+    get(pool, principal, id).await?;
+    Err(Error::Conflict("only a failed scan can be retried"))
 }
 
 pub(crate) struct UploadChunk {
@@ -187,7 +213,8 @@ pub(crate) async fn upload(
         spool_chunk(&directory, chunk.body, max, chunk.sha256),
     )
     .await
-    .map_err(|_| Error::UploadTimeout)??;
+    .map_err(|_| Error::UploadTimeout)?
+    .map_err(upload_storage_error)?;
     if length == 0 && initial.size_bytes != 0 {
         return Err(Error::Invalid("upload chunk must contain bytes"));
     }
@@ -216,8 +243,8 @@ async fn commit_chunk(
 ) -> Result<Asset, Error> {
     let mut transaction = pool.begin().await?;
     let asset: Asset = sqlx::query_as(
-        "SELECT id, item_id, storage_location, filename, size_bytes, uploaded_bytes, status, created_at
-         FROM assets WHERE workspace_id = $1 AND id = $2 FOR UPDATE",
+        "SELECT id, item_id, series_id, version, is_current, storage_location, filename, size_bytes, uploaded_bytes, status, scan_failure, encode(sha256, 'hex') AS sha256, created_at
+         FROM assets WHERE workspace_id = $1 AND id = $2 AND trashed_at IS NULL FOR UPDATE",
     )
     .bind(principal.workspace_id)
     .bind(id)
@@ -225,7 +252,9 @@ async fn commit_chunk(
     .await?
     .ok_or(Error::AssetNotFound)?;
     asset.check_offset(offset)?;
-    append_chunk(directory, &asset, &mut spool, length).await?;
+    append_chunk(directory, &asset, &mut spool, length)
+        .await
+        .map_err(upload_storage_error)?;
 
     let uploaded_bytes = offset + length as i64;
     let status = if uploaded_bytes == asset.size_bytes {
@@ -258,7 +287,7 @@ impl Asset {
         if self.uploaded_bytes != offset {
             return Err(Error::UploadOffset(self.uploaded_bytes));
         }
-        if self.status == Status::Quarantined {
+        if self.status != Status::Uploading {
             return Err(Error::Conflict("upload is already complete"));
         }
         Ok(())
@@ -274,18 +303,7 @@ async fn spool_chunk(
     let directory = directory.to_owned();
     let spool = tokio::task::spawn_blocking(move || tempfile::tempfile_in(directory))
         .await
-        .map_err(|_| Error::StorageUnavailable)?
-        .map_err(|error| {
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::NotFound
-                    | std::io::ErrorKind::NotADirectory
-                    | std::io::ErrorKind::PermissionDenied
-            ) {
-                return Error::StorageUnavailable;
-            }
-            error.into()
-        })?;
+        .map_err(|_| Error::StorageUnavailable)??;
     let mut spool = File::from_std(spool);
     let mut stream = body.into_data_stream();
     let mut length = 0;
@@ -308,6 +326,20 @@ async fn spool_chunk(
     spool.flush().await?;
     spool.seek(SeekFrom::Start(0)).await?;
     Ok((spool, length))
+}
+
+fn upload_storage_error(error: Error) -> Error {
+    let Error::Storage(error) = error else {
+        return error;
+    };
+    match error.kind() {
+        std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded => Error::StorageFull,
+        std::io::ErrorKind::NotFound
+        | std::io::ErrorKind::NotADirectory
+        | std::io::ErrorKind::PermissionDenied
+        | std::io::ErrorKind::ReadOnlyFilesystem => Error::StorageUnavailable,
+        _ => Error::Storage(error),
+    }
 }
 
 async fn append_chunk(
@@ -343,9 +375,24 @@ async fn append_chunk(
         return Err(Error::StorageInconsistent);
     }
     file.sync_all().await?;
-    #[cfg(unix)]
     if offset == 0 {
-        File::open(directory).await?.sync_all().await?;
+        Storage::sync_directory(directory).await?;
     }
     Ok(())
+}
+
+pub(crate) fn validate_filename(value: &str) -> Result<&str, Error> {
+    let filename = value.trim();
+    if filename.is_empty()
+        || matches!(filename, "." | "..")
+        || filename.chars().count() > 255
+        || filename
+            .chars()
+            .any(|character| character.is_control() || matches!(character, '/' | '\\'))
+    {
+        return Err(Error::Invalid(
+            "filename must be a single name of 1 to 255 characters",
+        ));
+    }
+    Ok(filename)
 }

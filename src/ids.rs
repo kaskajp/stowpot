@@ -24,6 +24,12 @@ macro_rules! id {
             }
         }
 
+        impl From<$name> for Uuid {
+            fn from(value: $name) -> Self {
+                value.0
+            }
+        }
+
         impl FromStr for $name {
             type Err = uuid::Error;
 
@@ -46,3 +52,16 @@ id!(TokenId);
 id!(ItemId);
 id!(ContentTypeId);
 id!(AssetId);
+id!(ScanClaimId);
+id!(ThumbnailClaimId);
+id!(ExtractionClaimId);
+id!(OcrClaimId);
+id!(AudioClaimId);
+id!(AudioRenditionId);
+id!(VideoClaimId);
+id!(VideoVariantId);
+id!(PurgeClaimId);
+id!(AuditEventId);
+id!(MediaGrantId);
+id!(AssetSeriesId);
+id!(OAuthInvitationId);

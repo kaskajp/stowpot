@@ -2,6 +2,7 @@ use crate::{
     credentials::Principal,
     error::Error,
     ids::{CmsId, UserId},
+    lifecycle,
     pagination::{Page, PageQuery, page_limit},
 };
 use serde::{Deserialize, Serialize};
@@ -92,7 +93,24 @@ pub(crate) async fn create(
         }
         (Role::User, permissions) => permissions.unwrap_or(Permissions::READ_ONLY),
     };
-    let user = insert(pool, principal.workspace_id, name, input.role, permissions).await?;
+    let mut transaction = pool.begin().await?;
+    let user = insert(
+        &mut *transaction,
+        principal.workspace_id,
+        name,
+        input.role,
+        permissions,
+    )
+    .await?;
+    lifecycle::audit(
+        &mut transaction,
+        principal.workspace_id,
+        Some(principal.user_id),
+        "user_created",
+        user.id.into(),
+    )
+    .await?;
+    transaction.commit().await?;
     tracing::info!(actor_id = %principal.user_id, user_id = %user.id, "user created");
     Ok(user)
 }
@@ -162,6 +180,7 @@ pub(crate) async fn update_access(
     access: UserAccess,
 ) -> Result<User, Error> {
     principal.require_admin()?;
+    let mut transaction = pool.begin().await?;
     let user: Option<User> = sqlx::query_as(
         "UPDATE users SET active = $3, edit_items = $4, manage_content_types = $5
          WHERE workspace_id = $1 AND id = $2 AND role = 'user'
@@ -172,9 +191,18 @@ pub(crate) async fn update_access(
     .bind(access.active)
     .bind(access.permissions.edit_items)
     .bind(access.permissions.manage_content_types)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *transaction)
     .await?;
     if let Some(user) = user {
+        lifecycle::audit(
+            &mut transaction,
+            principal.workspace_id,
+            Some(principal.user_id),
+            "user_access_updated",
+            user_id.into(),
+        )
+        .await?;
+        transaction.commit().await?;
         tracing::info!(
             actor_id = %principal.user_id,
             %user_id,
@@ -185,6 +213,7 @@ pub(crate) async fn update_access(
         );
         return Ok(user);
     }
+    transaction.rollback().await?;
     get(pool, principal, user_id).await?;
     Err(Error::Conflict("administrator permissions are fixed"))
 }

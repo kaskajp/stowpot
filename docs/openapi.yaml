@@ -14,6 +14,62 @@ paths:
           description: The database is ready.
         '503':
           description: The database is unavailable.
+  /openapi.yaml:
+    get:
+      operationId: getOpenApi
+      summary: Download the OpenAPI contract
+      security: []
+      responses:
+        '200':
+          description: The OpenAPI document.
+          content:
+            application/yaml:
+              schema: { type: string }
+  /v1/metrics:
+    get:
+      operationId: getMetrics
+      summary: Export private workspace metrics
+      description: Requires administrator permissions. Includes request, queue, worker completion and per-location uploaded, available, and filesystem capacity metrics.
+      responses:
+        '200':
+          description: Metrics in Prometheus text format.
+          content:
+            text/plain:
+              schema: { type: string }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+  /v1/audit-events:
+    get:
+      operationId: listAuditEvents
+      summary: List audit events in the workspace
+      description: Requires an administrator credential.
+      parameters:
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/Limit' }
+      responses:
+        '200':
+          description: A page of audit events.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, actor_id, action, target_id, created_at]
+                      properties:
+                        id: { type: string, format: uuid }
+                        actor_id: { type: [string, 'null'], format: uuid }
+                        action: { type: string }
+                        target_id: { type: string, format: uuid }
+                        created_at: { type: string, format: date-time }
+                  next_cursor: { type: [string, 'null'], format: uuid }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
   /v1/items:
     get:
       operationId: listItems
@@ -27,8 +83,16 @@ paths:
           name: limit
           schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
         - in: query
+          name: archived
+          description: List or search archived items instead of active items.
+          schema: { type: boolean, default: false }
+        - in: query
           name: q
-          description: Web-style search of current titles, tags, and content.
+          description: >
+            Web-style full-text search across current item titles, tags and content,
+            cleared attachment filenames, embedded metadata values, extracted document text, and OCR text.
+            The full query is evaluated against each item revision, filename, extraction record, or OCR result independently.
+            Each matching item appears once.
           schema: { type: string, maxLength: 512 }
         - in: query
           name: content_type_id
@@ -126,6 +190,33 @@ paths:
         '409': { $ref: '#/components/responses/Error' }
         '413': { $ref: '#/components/responses/Error' }
         '415': { $ref: '#/components/responses/Error' }
+  /v1/items/{id}/archive:
+    parameters:
+      - { $ref: '#/components/parameters/ResourceId' }
+    post:
+      operationId: archiveItem
+      summary: Archive an item and preserve its revisions
+      responses:
+        '200':
+          description: The archived item.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Item' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+    delete:
+      operationId: restoreItem
+      summary: Restore an item to active lists and search
+      responses:
+        '200':
+          description: The restored item.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Item' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
   /v1/items/{id}/assets:
     parameters:
       - { $ref: '#/components/parameters/ResourceId' }
@@ -209,7 +300,7 @@ paths:
     patch:
       operationId: uploadAssetChunk
       summary: Append a chunk at the committed upload offset
-      description: Requires item editing permission. Append up to 8 MiB per request. Completing the declared size moves the asset to quarantine.
+      description: Requires item editing permission. Append up to 8 MiB per request. Completing the declared size moves the asset to quarantine. If the assigned location is unavailable or has no space, the upload remains on that location at its last committed offset.
       parameters:
         - in: header
           name: Upload-Offset
@@ -241,8 +332,489 @@ paths:
         '409': { $ref: '#/components/responses/Error' }
         '413': { $ref: '#/components/responses/Error' }
         '415': { $ref: '#/components/responses/Error' }
+        '503':
+          $ref: '#/components/responses/Error'
+          description: The assigned location is unavailable (storage_unavailable) or all upload slots are busy (upload_busy).
+        '507':
+          $ref: '#/components/responses/Error'
+          description: The assigned location has insufficient space or reached its filesystem quota (storage_full).
+    delete:
+      operationId: trashAsset
+      summary: Move all revisions of a file to trash
+      responses:
+        '200':
+          description: The file's trash retention deadline.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TrashedAsset' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /v1/assets/{id}/restore:
+    parameters:
+      - { $ref: '#/components/parameters/ResourceId' }
+    post:
+      operationId: restoreAsset
+      summary: Restore a file and its revisions before the purge deadline
+      responses:
+        '200':
+          description: The restored file revision.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Asset' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /v1/assets/{id}/purge:
+    parameters:
+      - { $ref: '#/components/parameters/ResourceId' }
+    post:
+      operationId: requestAssetPurge
+      summary: Queue a trashed file and its revisions for permanent deletion
+      description: Requires an administrator.
+      responses:
+        '202': { description: The file was queued for deletion. }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /v1/assets/{id}/revisions:
+    parameters:
+      - { $ref: '#/components/parameters/ResourceId' }
+    get:
+      operationId: listAssetRevisions
+      summary: List immutable file revisions and any staged replacement
+      parameters:
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/Limit' }
+      responses:
+        '200':
+          description: File revisions in cursor order.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/Asset' }
+                  next_cursor: { type: [string, 'null'], format: uuid }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+    post:
+      operationId: beginAssetReplacement
+      summary: Begin a new file revision that becomes current after scan clearance
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 128 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [filename, size_bytes]
+              properties:
+                filename: { type: string, minLength: 1, maxLength: 255 }
+                size_bytes: { type: integer, format: int64, minimum: 0 }
+                storage_location: { type: string, description: Defaults to the storage location of the current revision. }
+      responses:
+        '201':
+          description: The new upload revision.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Asset' }
+        '200':
+          description: The existing upload revision and current offset.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Asset' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /v1/assets/{id}/media-grants:
+    parameters:
+      - { $ref: '#/components/parameters/ResourceId' }
+    post:
+      operationId: issueMediaGrant
+      summary: Issue a temporary URL for one cleared thumbnail, audio rendition, or HLS video
+      description: Requires an administrator and explicitly enabled media grants.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [kind]
+              properties:
+                kind: { type: string, enum: [thumbnail, audio, video] }
+                ttl_seconds: { type: integer, minimum: 1, maximum: 900, default: 300 }
+      responses:
+        '201':
+          description: The temporary media URL. Anyone holding it can use it while valid.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MediaGrant' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /v1/media-grants/{id}:
+    parameters:
+      - { $ref: '#/components/parameters/ResourceId' }
+    delete:
+      operationId: revokeMediaGrant
+      summary: Revoke a media grant by ID
+      responses:
+        '204': { description: The grant is revoked. }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+  /v1/media-grants/{token}/content:
+    parameters:
+      - { $ref: '#/components/parameters/MediaGrantSecret' }
+    get:
+      security: []
+      operationId: readGrantedContent
+      summary: Read granted thumbnail bytes or stream granted audio
+      responses:
+        '200':
+          description: The granted thumbnail or audio rendition.
+          content:
+            image/jpeg:
+              schema: { type: string, format: binary }
+            audio/mp4:
+              schema: { type: string, format: binary }
+        '206': { description: Audio byte range. }
+        '401': { $ref: '#/components/responses/Error' }
+    options:
+      operationId: preflightGrantedContent
+      security: []
+      responses:
+        '204': { $ref: '#/components/responses/MediaGrantPreflight' }
+  /v1/media-grants/{token}/video/master.m3u8:
+    parameters:
+      - { $ref: '#/components/parameters/MediaGrantSecret' }
+    get:
+      security: []
+      operationId: readGrantedVideoMaster
+      summary: Read an HLS master with a temporary media grant
+      responses:
+        '200':
+          description: The master playlist with relative paths under the same media grant.
+          content:
+            application/vnd.apple.mpegurl:
+              schema: { type: string }
+        '401': { $ref: '#/components/responses/Error' }
+    options:
+      operationId: preflightGrantedVideoMaster
+      security: []
+      responses:
+        '204': { $ref: '#/components/responses/MediaGrantPreflight' }
+  /v1/media-grants/{token}/video/{variant}/{part}:
+    parameters:
+      - { $ref: '#/components/parameters/MediaGrantSecret' }
+      - in: path
+        name: variant
+        required: true
+        schema: { type: string, format: uuid }
+      - in: path
+        name: part
+        required: true
+        schema: { type: string, pattern: '^(index\.m3u8|init\.mp4|seg-[0-9]{5}\.m4s)$' }
+    get:
+      security: []
+      operationId: readGrantedVideoPart
+      summary: Read an HLS playlist or fragment with a temporary media grant
+      responses:
+        '200': { description: The requested HLS resource. }
+        '206': { description: The requested byte range. }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+    options:
+      operationId: preflightGrantedVideoPart
+      security: []
+      responses:
+        '204': { $ref: '#/components/responses/MediaGrantPreflight' }
+  /v1/trash:
+    get:
+      operationId: listTrash
+      summary: List trashed files
+      parameters:
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/Limit' }
+      responses:
+        '200':
+          description: A page of files and their purge deadlines.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/TrashedAsset' }
+                  next_cursor: { type: [string, 'null'], format: uuid }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+  /v1/settings/trash-retention:
+    get:
+      operationId: getTrashRetention
+      summary: Read the default retention for newly trashed files
+      responses:
+        '200':
+          description: The default retention in days.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TrashRetention' }
+        '403': { $ref: '#/components/responses/Error' }
+    put:
+      operationId: setTrashRetention
+      summary: Change the retention period for future trash operations
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TrashRetention' }
+      responses:
+        '200':
+          description: The updated retention.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TrashRetention' }
+        '403': { $ref: '#/components/responses/Error' }
+  /v1/assets/{id}/content:
+    parameters:
+      - { $ref: '#/components/parameters/ResourceId' }
+    get:
+      operationId: downloadAsset
+      summary: Download a scanned original
+      description: Requires an authenticated reader. Only assets that passed scanning are available.
+      parameters:
+        - in: header
+          name: Range
+          description: A single HTTP byte range.
+          schema: { type: string, example: 'bytes=0-65535' }
+      responses:
+        '200':
+          description: The original bytes as a private attachment.
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        '206':
+          description: The requested byte range.
+          headers:
+            Content-Range:
+              schema: { type: string }
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '416': { $ref: '#/components/responses/Error' }
         '503': { $ref: '#/components/responses/Error' }
-        '507': { $ref: '#/components/responses/Error' }
+  /v1/assets/{id}/audio:
+    parameters:
+      - { $ref: '#/components/parameters/ResourceId' }
+    get:
+      operationId: getAssetAudio
+      summary: Read the private audio rendition status for a cleared asset
+      responses:
+        '200':
+          description: The job status and its authenticated playback path when ready.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Audio' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /v1/assets/{id}/audio/content:
+    parameters:
+      - { $ref: '#/components/parameters/ResourceId' }
+    get:
+      operationId: readAssetAudio
+      summary: Stream the private AAC-LC M4A rendition
+      parameters:
+        - in: header
+          name: Range
+          description: A single HTTP byte range.
+          schema: { type: string, example: 'bytes=0-65535' }
+      responses:
+        '200':
+          description: The complete audio rendition.
+          content:
+            audio/mp4:
+              schema: { type: string, format: binary }
+        '206':
+          description: The requested byte range.
+          headers:
+            Content-Range:
+              schema: { type: string }
+          content:
+            audio/mp4:
+              schema: { type: string, format: binary }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '416': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+  /v1/assets/{id}/video:
+    parameters:
+      - { $ref: '#/components/parameters/ResourceId' }
+    get:
+      operationId: getAssetVideo
+      summary: Read HLS video status and completed variants
+      responses:
+        '200':
+          description: The video job and its authenticated master playlist path when a variant is ready.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Video' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /v1/assets/{id}/video/master.m3u8:
+    parameters:
+      - { $ref: '#/components/parameters/ResourceId' }
+    get:
+      operationId: readVideoMaster
+      summary: Read the authenticated HLS master playlist
+      responses:
+        '200':
+          description: Master playlist with the currently available renditions.
+          content:
+            application/vnd.apple.mpegurl:
+              schema: { type: string }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /v1/assets/{id}/video/{variant}/{part}:
+    parameters:
+      - { $ref: '#/components/parameters/ResourceId' }
+      - in: path
+        name: variant
+        required: true
+        schema: { type: string, format: uuid }
+      - in: path
+        name: part
+        required: true
+        schema: { type: string, pattern: '^(index\.m3u8|init\.mp4|seg-[0-9]{5}\.m4s)$' }
+    get:
+      operationId: readVideoPart
+      summary: Read an authenticated HLS variant playlist, initialization file, or segment
+      parameters:
+        - in: header
+          name: Range
+          description: A single HTTP byte range.
+          schema: { type: string, example: 'bytes=0-65535' }
+      responses:
+        '200':
+          description: The requested HLS resource.
+          content:
+            application/vnd.apple.mpegurl:
+              schema: { type: string }
+            video/mp4:
+              schema: { type: string, format: binary }
+        '206':
+          description: The requested byte range.
+          headers:
+            Content-Range:
+              schema: { type: string }
+          content:
+            application/vnd.apple.mpegurl:
+              schema: { type: string }
+            video/mp4:
+              schema: { type: string, format: binary }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '416': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+  /v1/assets/{id}/scan-retry:
+    parameters:
+      - { $ref: '#/components/parameters/ResourceId' }
+    post:
+      operationId: retryAssetScan
+      summary: Requeue a failed asset scan
+      description: Requires an administrator credential and a file in the scan_failed state.
+      responses:
+        '200':
+          description: The asset was returned to the quarantine queue.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Asset' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /v1/assets/{id}/extraction:
+    parameters:
+      - { $ref: '#/components/parameters/ResourceId' }
+    get:
+      operationId: getAssetExtraction
+      summary: Read extraction and OCR status and embedded metadata for a cleared asset
+      parameters:
+        - in: query
+          name: include_text
+          description: Include extracted and recognized text when each result is ready.
+          schema: { type: boolean, default: false }
+      responses:
+        '200':
+          description: Extraction status, embedded metadata, and OCR status, with optional text.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Extraction' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /v1/assets/{id}/thumbnail:
+    parameters:
+      - { $ref: '#/components/parameters/ResourceId' }
+    get:
+      operationId: getAssetThumbnail
+      summary: Read thumbnail status and dimensions for a scanned asset
+      responses:
+        '200':
+          description: The thumbnail job and its authenticated content path when ready.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Thumbnail' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /v1/assets/{id}/thumbnail/content:
+    parameters:
+      - { $ref: '#/components/parameters/ResourceId' }
+    get:
+      operationId: readAssetThumbnail
+      summary: Read the private JPEG thumbnail of a scanned asset
+      responses:
+        '200':
+          description: The thumbnail image.
+          content:
+            image/jpeg:
+              schema: { type: string, format: binary }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
   /v1/storage-locations:
     get:
       operationId: listStorageLocations
@@ -498,9 +1070,86 @@ paths:
         '401': { $ref: '#/components/responses/Error' }
         '403': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
+  /v1/users/{id}/oauth-invitations:
+    parameters:
+      - { $ref: '#/components/parameters/ResourceId' }
+    post:
+      operationId: issueOAuthInvitation
+      summary: Issue an invitation for a user's OAuth identity
+      description: Requires an administrator credential and an OAuth issuer. The code is returned once and expires in 30 minutes.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [subject]
+              properties:
+                subject: { type: string, pattern: '^[!-~]{1,255}$' }
+      responses:
+        '201':
+          description: The invitation.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, code, expires_at]
+                properties:
+                  id: { type: string, format: uuid }
+                  code: { type: string, pattern: '^[a-f0-9]{64}$' }
+                  expires_at: { type: string, format: date-time }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /v1/oauth/invitations/redeem:
+    post:
+      operationId: redeemOAuthInvitation
+      summary: Link the OAuth identity to a local user
+      description: Send an issuer access token for the invitation's subject with the MCP resource as its audience and the stowpot.read scope.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [code]
+              properties:
+                code: { type: string, pattern: '^[A-Fa-f0-9]{64}$' }
+      responses:
+        '204': { description: The OAuth identity is linked. }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '404': { description: OAuth is disabled. }
+        '503': { $ref: '#/components/responses/Error' }
+  /.well-known/oauth-protected-resource:
+    get:
+      operationId: getOAuthResourceMetadata
+      summary: Discover OAuth configuration for the MCP resource
+      security: []
+      responses:
+        '200': { $ref: '#/components/responses/OAuthResourceMetadata' }
+        '404': { description: OAuth is disabled. }
+  /.well-known/oauth-protected-resource/mcp:
+    get:
+      operationId: getMcpOAuthResourceMetadata
+      summary: Discover OAuth configuration at the resource-specific path
+      security: []
+      responses:
+        '200': { $ref: '#/components/responses/OAuthResourceMetadata' }
+        '404': { description: OAuth is disabled. }
 components:
   parameters:
     ResourceId: { in: path, name: id, required: true, schema: { type: string, format: uuid } }
+    MediaGrantSecret:
+      in: path
+      name: token
+      required: true
+      description: Temporary media credential from the issued grant URL.
+      schema: { type: string, pattern: '^[A-Fa-f0-9]{64}$' }
     Cursor: { in: query, name: cursor, schema: { type: string, format: uuid } }
     Limit: { in: query, name: limit, schema: { type: integer, minimum: 1, maximum: 100, default: 50 } }
   securitySchemes:
@@ -508,6 +1157,33 @@ components:
       type: http
       scheme: bearer
   responses:
+    MediaGrantPreflight:
+      description: CORS preflight for a media grant when grants are enabled.
+      headers:
+        Access-Control-Allow-Origin:
+          schema: { const: '*' }
+        Access-Control-Allow-Methods:
+          schema: { const: 'GET, HEAD, OPTIONS' }
+        Access-Control-Allow-Headers:
+          schema: { const: Range }
+    OAuthResourceMetadata:
+      description: The resource URL, issuer and supported scopes.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [resource, authorization_servers, scopes_supported, bearer_methods_supported]
+            properties:
+              resource: { type: string, format: uri }
+              authorization_servers:
+                type: array
+                items: { type: string, format: uri }
+              scopes_supported:
+                type: array
+                items: { enum: [stowpot.read, stowpot.write, stowpot.manage_types] }
+              bearer_methods_supported:
+                type: array
+                items: { const: header }
     Error:
       description: A request or service error.
       content:
@@ -567,6 +1243,7 @@ components:
         revision: { type: integer, minimum: 1 }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
+        archived_at: { type: string, format: date-time }
         title: { type: string }
         tags: { $ref: '#/components/schemas/Tags' }
         content_type: { $ref: '#/components/schemas/ItemType' }
@@ -646,13 +1323,134 @@ components:
             fields: { $ref: '#/components/schemas/Fields' }
     Asset:
       type: object
-      required: [id, item_id, storage_location, filename, size_bytes, uploaded_bytes, status, created_at]
+      required: [id, item_id, series_id, version, is_current, storage_location, filename, size_bytes, uploaded_bytes, status, created_at]
       properties:
         id: { type: string, format: uuid }
         item_id: { type: string, format: uuid }
+        series_id: { type: string, format: uuid }
+        version: { type: integer, minimum: 1 }
+        is_current: { type: boolean }
         storage_location: { type: string }
         filename: { type: string }
         size_bytes: { type: integer, format: int64, minimum: 0 }
         uploaded_bytes: { type: integer, format: int64, minimum: 0 }
-        status: { type: string, enum: [uploading, quarantined] }
+        status: { type: string, enum: [uploading, quarantined, ready, rejected, scan_failed] }
+        sha256: { type: string, pattern: '^[0-9a-f]{64}$', description: SHA-256 of a cleared original. }
+        scan_failure:
+          type: string
+          enum: [scanner_unavailable, timed_out, invalid_response, storage_read_failed, size_mismatch, scan_limit]
         created_at: { type: string, format: date-time }
+    Extraction:
+      type: object
+      required: [asset_id, status, metadata, truncated]
+      properties:
+        asset_id: { type: string, format: uuid }
+        status: { type: string, enum: [pending, ready, unsupported, failed] }
+        format: { type: string, enum: [image, text, pdf, docx] }
+        failure:
+          type: string
+          enum: [invalid_document, input_limit, output_limit, storage_unavailable, processor_unavailable, timed_out]
+        metadata:
+          type: object
+          description: Namespaced EXIF, IPTC, and XMP values. Empty for documents.
+          additionalProperties: true
+        text:
+          type: string
+          description: Present when requested and extraction is ready. Capped at 256 KiB.
+        truncated:
+          type: boolean
+          description: Whether extraction reached the text output limit.
+        ocr:
+          $ref: '#/components/schemas/Ocr'
+    Ocr:
+      type: object
+      required: [status, pages_processed, truncated]
+      properties:
+        status: { type: string, enum: [pending, ready, unsupported, failed] }
+        failure:
+          type: string
+          enum: [invalid_document, input_limit, output_limit, storage_unavailable, processor_unavailable, timed_out]
+        pages_processed:
+          type: integer
+          minimum: 0
+          description: Number of images or PDF pages sent to OCR. A PDF with usable embedded text on every inspected page has zero.
+        truncated:
+          type: boolean
+          description: Whether OCR reached the PDF page limit, embedded text probe limit, or recognized text limit.
+        text:
+          type: string
+          description: Present when requested and OCR is ready. Capped at 256 KiB.
+    TrashedAsset:
+      type: object
+      required: [id, item_id, filename, trashed_at, purge_at]
+      properties:
+        id: { type: string, format: uuid }
+        item_id: { type: string, format: uuid }
+        filename: { type: string }
+        trashed_at: { type: string, format: date-time }
+        purge_at: { type: string, format: date-time }
+    TrashRetention:
+      type: object
+      required: [days]
+      properties:
+        days: { type: integer, minimum: 0, maximum: 90000000, default: 30 }
+    MediaGrant:
+      type: object
+      required: [id, kind, expires_at, href]
+      properties:
+        id: { type: string, format: uuid }
+        kind: { type: string, enum: [thumbnail, audio, video] }
+        expires_at: { type: string, format: date-time }
+        href: { type: string, format: uri-reference }
+    Video:
+      type: object
+      required: [asset_id, status, variants]
+      properties:
+        asset_id: { type: string, format: uuid }
+        status:
+          type: string
+          enum: [pending, ready, unsupported, failed]
+          description: Pending and failed jobs can have playable completed variants.
+        failure:
+          type: string
+          enum: [invalid_media, input_limit, output_limit, storage_unavailable, processor_unavailable, timed_out]
+        href: { type: string, description: Authenticated relative master playlist URL, format: uri-reference }
+        variants:
+          type: array
+          items: { $ref: '#/components/schemas/VideoVariant' }
+    VideoVariant:
+      type: object
+      required: [id, tier, width, height, bandwidth_bps]
+      properties:
+        id: { type: string, format: uuid }
+        tier: { type: string, enum: [source, p720, p1080, p2160] }
+        width: { type: integer, minimum: 2, maximum: 3840 }
+        height: { type: integer, minimum: 2, maximum: 3840 }
+        bandwidth_bps: { type: integer, format: int64, minimum: 1 }
+    Audio:
+      type: object
+      required: [asset_id, status]
+      properties:
+        asset_id: { type: string, format: uuid }
+        status: { type: string, enum: [pending, ready, unsupported, failed] }
+        failure:
+          type: string
+          enum: [invalid_media, input_limit, output_limit, storage_unavailable, processor_unavailable, timed_out]
+        rendition_id: { type: string, format: uuid }
+        channels: { type: integer, enum: [1, 2] }
+        duration_ms: { type: integer, format: int64, minimum: 1, maximum: 14400000 }
+        size_bytes: { type: integer, format: int64, minimum: 1, maximum: 268435456 }
+        href: { type: string, description: Authenticated relative playback URL, format: uri-reference }
+    Thumbnail:
+      type: object
+      required: [asset_id, status]
+      properties:
+        asset_id: { type: string, format: uuid }
+        status: { type: string, enum: [pending, ready, unsupported, failed] }
+        failure:
+          type: string
+          enum: [invalid_image, source_limit, storage_unavailable, processor_unavailable, processor_failed, timed_out]
+        width: { type: integer, minimum: 1, maximum: 512 }
+        height: { type: integer, minimum: 1, maximum: 512 }
+        size_bytes: { type: integer, minimum: 1, maximum: 1048576 }
+        href: { type: string, description: Authenticated relative image URL, format: uri-reference }

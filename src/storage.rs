@@ -1,4 +1,7 @@
-use crate::{error::Error, ids::AssetId};
+use crate::{
+    error::Error,
+    ids::{AssetId, AudioRenditionId, VideoVariantId},
+};
 use anyhow::{Context, ensure};
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -133,6 +136,13 @@ impl Storage {
             .ok_or(Error::StorageUnavailable)
     }
 
+    pub(crate) fn configured_locations(&self) -> impl Iterator<Item = (&str, &Path)> {
+        self.inner
+            .locations
+            .iter()
+            .map(|(name, path)| (name.as_str(), path.as_path()))
+    }
+
     pub(crate) fn permit(&self) -> Result<tokio::sync::OwnedSemaphorePermit, Error> {
         self.inner
             .slots
@@ -143,5 +153,46 @@ impl Storage {
 
     pub(crate) fn file_path(directory: &Path, id: AssetId) -> PathBuf {
         directory.join(format!("{id}.staged"))
+    }
+
+    pub(crate) fn thumbnail_path(directory: &Path, id: AssetId) -> PathBuf {
+        directory.join(format!("{id}.thumbnail.jpg"))
+    }
+
+    pub(crate) fn audio_path(directory: &Path, id: AudioRenditionId) -> PathBuf {
+        directory.join(format!("{id}.audio.m4a"))
+    }
+
+    pub(crate) fn video_path(directory: &Path, id: VideoVariantId) -> PathBuf {
+        directory.join(format!("{id}.hls"))
+    }
+
+    pub(crate) async fn publish_file(
+        temporary: &Path,
+        path: &Path,
+        directory: &Path,
+    ) -> std::io::Result<()> {
+        let file = tokio::fs::File::options()
+            .write(true)
+            .open(temporary)
+            .await?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .await?;
+        }
+        file.sync_all().await?;
+        drop(file);
+        tokio::fs::rename(temporary, path).await?;
+        Self::sync_directory(directory).await
+    }
+
+    pub(crate) async fn sync_directory(directory: &Path) -> std::io::Result<()> {
+        #[cfg(unix)]
+        tokio::fs::File::open(directory).await?.sync_all().await?;
+        #[cfg(not(unix))]
+        let _ = directory;
+        Ok(())
     }
 }

@@ -1,3 +1,13 @@
-.git
-.env
-target
+**
+!Cargo.toml
+!Cargo.lock
+!src/
+!src/**
+!migrations/
+!migrations/**
+!docs/
+!docs/openapi.yaml
+!ops/
+!ops/clamd.conf
+!ops/freshclam.conf
+!ops/clamd-start

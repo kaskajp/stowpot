@@ -1,6 +1,31 @@
+x-database-env: &database-env
+  PGHOST: postgres
+  PGDATABASE: stowpot
+  PGUSER: stowpot
+  PGPASSWORD: ${STOWPOT_POSTGRES_PASSWORD:?Set a database password in .env}
+  STOWPOT_STORAGE_LOCATIONS: '${STOWPOT_STORAGE_LOCATIONS:-{"default":"/var/lib/stowpot/assets"}}'
+
+x-worker: &worker
+  image: ${STOWPOT_IMAGE:-stowpot:local}
+  profiles: [workers]
+  restart: unless-stopped
+  environment:
+    <<: *database-env
+    STOWPOT_DB_MAX_CONNECTIONS: '2'
+  volumes:
+    - assets_data:/var/lib/stowpot/assets
+  depends_on:
+    postgres:
+      condition: service_healthy
+    stowpot:
+      condition: service_healthy
+  mem_limit: 768m
+  cpus: 1
+
 services:
   postgres:
     image: postgres:17
+    restart: unless-stopped
     environment:
       POSTGRES_DB: stowpot
       POSTGRES_USER: stowpot
@@ -12,15 +37,21 @@ services:
       interval: 2s
       timeout: 3s
       retries: 20
+
   stowpot:
-    build: .
+    image: ${STOWPOT_IMAGE:-stowpot:local}
+    build:
+      context: .
+      target: runtime
+    restart: unless-stopped
     environment:
-      PGHOST: postgres
-      PGDATABASE: stowpot
-      PGUSER: stowpot
-      PGPASSWORD: ${STOWPOT_POSTGRES_PASSWORD:?Set a database password in .env}
+      <<: *database-env
       STOWPOT_LISTEN: 0.0.0.0:8080
-      STOWPOT_STORAGE_LOCATIONS: '{"default":"/var/lib/stowpot/assets"}'
+      STOWPOT_MAX_FILE_BYTES: ${STOWPOT_MAX_FILE_BYTES:-68719476736}
+      STOWPOT_ENABLE_MEDIA_GRANTS: ${STOWPOT_ENABLE_MEDIA_GRANTS:-false}
+      STOWPOT_PUBLIC_URL: ${STOWPOT_PUBLIC_URL:-}
+      STOWPOT_OAUTH_ISSUER: ${STOWPOT_OAUTH_ISSUER:-}
+      STOWPOT_OAUTH_JWKS_URL: ${STOWPOT_OAUTH_JWKS_URL:-}
     volumes:
       - assets_data:/var/lib/stowpot/assets
     ports:
@@ -28,7 +59,75 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "--max-time", "3", "http://127.0.0.1:8080/healthz"]
+      interval: 5s
+      timeout: 4s
+      start_period: 30s
+      retries: 12
+
+  import:
+    image: ${STOWPOT_IMAGE:-stowpot:local}
+    profiles: [tools]
+    entrypoint: ["stowpot-import"]
+    network_mode: "service:stowpot"
+    volumes:
+      - assets_data:/var/lib/stowpot/assets
+
+  clamd:
+    image: ${STOWPOT_SCANNER_IMAGE:-stowpot-scanner:local}
+    build:
+      context: .
+      target: scanner
+    profiles: [workers]
+    restart: unless-stopped
+    mem_limit: ${STOWPOT_CLAMD_MEMORY:-3g}
+    volumes:
+      - clamav_signatures:/var/lib/clamav
+    healthcheck:
+      test: ["CMD", "clamdscan", "--ping=1"]
+      interval: 10s
+      timeout: 5s
+      retries: 18
+
+  scan:
+    <<: *worker
+    command: ["scan", "--clamd", "clamd:3310"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      stowpot:
+        condition: service_healthy
+      clamd:
+        condition: service_healthy
+
+  thumbnail:
+    <<: *worker
+    command: ["thumbnail"]
+
+  extract:
+    <<: *worker
+    command: ["extract"]
+
+  ocr:
+    <<: *worker
+    command: ["ocr"]
+
+  audio:
+    <<: *worker
+    command: ["audio"]
+
+  video:
+    <<: *worker
+    command: ["video"]
+    mem_limit: ${STOWPOT_VIDEO_MEMORY:-3g}
+    cpus: 2
+
+  purge:
+    <<: *worker
+    command: ["purge"]
 
 volumes:
   postgres_data:
   assets_data:
+  clamav_signatures:

@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+die() {
+    printf '%s\n' "$*" >&2
+    exit 1
+}
+
+if [[ $# != 3 ]]; then
+    die "Usage: $0 backup DIRECTORY RECIPIENT | restore DIRECTORY IDENTITY_FILE"
+fi
+action=$1
+directory=$2
+key=$3
+
+compose() {
+    docker compose --profile workers "$@"
+}
+
+database() {
+    compose exec -T postgres "$@"
+}
+
+assets() {
+    compose run --rm --no-deps -T --entrypoint "$@"
+}
+
+running=$(compose ps --services --status running --status restarting --status paused)
+[[ $running == postgres ]] || die "Stop all project services except PostgreSQL first."
+
+locations=$(compose config --format json | jq -ce '
+    .services.stowpot as $app
+    | ($app.environment.STOWPOT_STORAGE_LOCATIONS | fromjson)
+    | select(type == "object" and has("default"))
+    | select(all(keys[]; test("^[a-z0-9_-]{1,32}$")))
+    | select(all(.[]; type == "string" and startswith("/") and
+        (endswith("/") or test("[[:cntrl:]]|//|/\\.\\.?(/|$)") | not)))
+    | [.[]] as $paths
+    | select(all($paths[];
+        . as $path | [$paths[] | select(. == $path or startswith($path + "/"))] | length == 1))
+    | select(all(.[]; . as $path
+        | any($app.volumes[]; .target == $path and (.type == "bind" or .type == "volume"))))
+') || die "Each storage location must have its own mounted absolute path in the Stowpot service."
+
+names=$(jq -r 'keys[]' <<< "$locations")
+files=(database.dump.age)
+for name in $names; do
+    files+=("storage-$name.tar.age")
+done
+
+storage_path() {
+    jq -r --arg name "$1" '.[$name]' <<< "$locations"
+}
+
+stored_originals() {
+    database psql -X -U stowpot -d stowpot -At -v ON_ERROR_STOP=1 -v location="$1" <<'SQL'
+SELECT id FROM assets
+WHERE storage_location = :'location'
+  AND (uploaded_bytes > 0 OR status <> 'uploading')
+  AND to_jsonb(assets)->>'purge_started_at' IS NULL
+SQL
+}
+
+manifest() {
+    local file digest
+    printf 'stowpot-backup-v1\n'
+    for file in "${files[@]}"; do
+        digest=$(openssl dgst -sha256 -binary < "$directory/$file" | openssl base64 -A) || return
+        printf '%s  %s\n' "$digest" "$file"
+    done
+}
+
+case $action in
+    backup)
+        used=$(database psql -X -U stowpot -d stowpot -At -v ON_ERROR_STOP=1 \
+            -c 'SELECT DISTINCT storage_location FROM assets ORDER BY storage_location')
+        for name in $used; do
+            jq -e --arg name "$name" 'has($name)' <<< "$locations" >/dev/null ||
+                die "Configure the storage location '$name' before backing up."
+        done
+        mkdir -- "$directory"
+        database pg_dump -U stowpot -d stowpot --format=custom --no-owner --no-acl |
+            age -r "$key" -o "$directory/database.dump.age"
+        for name in $names; do
+            path=$(storage_path "$name")
+            stored_originals "$name" |
+                assets /bin/sh stowpot -ec '
+                    cd "$1"
+                    while IFS= read -r id; do
+                        [ -f "$id.staged" ] || {
+                            echo "Original $id is missing from storage location $2" >&2
+                            exit 1
+                        }
+                    done
+                    exec tar --one-file-system -cf - .
+                ' sh "$path" "$name" |
+                age -r "$key" -o "$directory/storage-$name.tar.age"
+        done
+        manifest | age -r "$key" -o "$directory/manifest.age"
+        ;;
+    restore)
+        expected=$(age -d -i "$key" -- "$directory/manifest.age")
+        actual=$(manifest)
+        [[ $expected == "$actual" ]] || die "Backup files or storage location names differ from the manifest."
+        objects=$(database psql -X -U stowpot -d stowpot -At -v ON_ERROR_STOP=1 -c \
+            "SELECT count(*) FROM pg_namespace n WHERE n.nspname NOT LIKE 'pg_%'
+             AND n.nspname <> 'information_schema'
+             AND (n.nspname <> 'public' OR EXISTS (
+                 SELECT FROM pg_class c WHERE c.relnamespace = n.oid
+             ))")
+        [[ $objects == 0 ]] || die "Restore requires a fresh PostgreSQL database."
+        for name in $names; do
+            path=$(storage_path "$name")
+            assets /bin/sh stowpot -ec '
+                [ -d "$1" ] && [ -w "$1" ] &&
+                    entry=$(find "$1" -mindepth 1 -maxdepth 1 -print -quit) &&
+                    [ -z "$entry" ] || {
+                        echo "Restore requires an empty, writable storage mount at $1" >&2
+                        exit 1
+                    }
+            ' sh "$path"
+        done
+        for name in $names; do
+            path=$(storage_path "$name")
+            age -d -i "$key" -- "$directory/storage-$name.tar.age" |
+                assets tar stowpot -C "$path" --no-same-owner -xf -
+        done
+        age -d -i "$key" -- "$directory/database.dump.age" |
+            database pg_restore -U stowpot -d stowpot --single-transaction --no-owner --no-acl
+        ;;
+    *) die "Expected backup or restore." ;;
+esac

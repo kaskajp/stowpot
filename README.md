@@ -7,17 +7,32 @@ Stowpot is a self-hosted CMS with REST and MCP interfaces. Each installation has
 Install Docker with Compose. Copy `.env.example` to `.env` and set `STOWPOT_POSTGRES_PASSWORD` to a generated password. Set `STOWPOT_PORT` if port 8080 is already in use.
 
 ```sh
-docker compose up --build -d
+docker compose --profile workers up --build -d --wait --wait-timeout 300
 docker compose run --rm stowpot bootstrap Home
 ```
 
 Save the returned administrator token securely. Bootstrap initializes one CMS per database. Issue a separate integration credential with `docker compose run --rm stowpot issue-token USER_ID --scope read`. Revoke it with `docker compose run --rm stowpot revoke-token TOKEN_ID`.
 
-The service binds to localhost by default. This slice uses bearer tokens for local REST and MCP. The project plan tracks OAuth and verification with ChatGPT.
+The service binds to localhost by default and accepts bearer tokens for local REST and MCP. The workers scan quarantined uploads and generate their derivatives. For HTTPS, upgrades and encrypted backups, see the [deployment guide](docs/deployment.md).
 
 To run from source against an existing PostgreSQL database, set `DATABASE_URL` or the standard `PGHOST`, `PGDATABASE`, `PGUSER`, and `PGPASSWORD` variables. With Rust 1.94 or later, use `cargo run --locked -- bootstrap Home` and `cargo run --locked -- serve`. The process applies migrations at startup.
 
 An upgrade of a database with one existing CMS preserves its item IDs and token permissions. Run bootstrap once after upgrading to create the first administrator. If a database already has several workspaces, give each workspace its own database before upgrading.
+
+### Connect from T3 Code
+
+Issue a read-scoped credential for the local CMS and make it available to the T3 Code project as `STOWPOT_LOCAL_TOKEN`. Add a Streamable HTTP MCP server to that project's settings.
+
+```json
+{
+  "stowpot-local": {
+    "url": "http://127.0.0.1:8080/mcp",
+    "headers": {"Authorization": "Bearer ${STOWPOT_LOCAL_TOKEN}"}
+  }
+}
+```
+
+In a fresh session in that project, ask T3 Code to list items using `stowpot-local`. Use the configured port if you changed it. For write testing, issue a separate write-scoped token for a user with item editing access.
 
 ## Manage access
 
@@ -53,7 +68,7 @@ curl -fsS -G http://127.0.0.1:8080/v1/items \
   --data-urlencode 'q=garage'
 ```
 
-Browse the [REST contract](docs/openapi.yaml), also served as `/openapi.yaml`. The Streamable HTTP endpoint is `/mcp`, with the same bearer token. Clients can discover the item and content-type tools through `tools/list`. New resource IDs are UUIDv7 strings in JSON and distinct ID types in Rust.
+Browse the [REST contract](docs/openapi.yaml), also served as `/openapi.yaml`, and the [MCP tool reference](docs/mcp-tools.md). The Streamable HTTP endpoint is `/mcp`, with the same bearer token. Clients can discover the current tool schemas through `tools/list`. New resource IDs are UUIDv7 strings in JSON and distinct ID types in Rust.
 
 ## Create and apply a content type
 
@@ -79,9 +94,109 @@ Start an upload with `POST /v1/items/{id}/assets` or MCP `create_asset_upload`. 
 
 Send bytes with authenticated `PATCH /v1/assets/{id}` requests using `Content-Type: application/octet-stream` and `Upload-Offset` set to the last committed byte count. Each request can carry up to 8 MiB. An optional `Upload-SHA256` header verifies the chunk. After an interrupted request, use `GET /v1/assets/{id}` or MCP `get_asset` to retrieve `uploaded_bytes`, then resume from that offset. Send a zero-byte chunk to finalize an empty file.
 
-The completed asset appears as `quarantined` in item asset listings. Original bytes are private on disk while the scanning and download workflow is being built.
+The completed asset appears as `quarantined` in item asset listings. The scan worker moves it to `ready` after a clean verdict.
 
 The server defaults to `./data` for local runs, and Compose uses a named data volume. Set `STOWPOT_STORAGE_LOCATIONS` to a JSON map of names to existing private mount paths, with a `default` entry. For example, `{"default":"/mnt/stowpot","archive":"/mnt/archive/stowpot"}`. Keep the same names across restarts. `GET /v1/storage-locations` lists names without exposing the paths. `STOWPOT_MAX_FILE_BYTES` sets the limit per file and defaults to 64 GiB.
+
+An upload to an unavailable location returns HTTP 503 with `storage_unavailable`. A full filesystem or exceeded filesystem quota returns HTTP 507 with `storage_full`. The location and committed offset stay on the asset. Resume at that offset when the location is writable again.
+
+## Import a local folder
+
+Run the import client on the machine that holds the files. Set `STOWPOT_TOKEN` to a credential with item editing access. Use HTTPS for a remote instance or the default localhost URL.
+
+```sh
+cargo run --locked --bin stowpot-import -- ./photos --session ./photos-import
+```
+
+The client creates one untyped item per regular file and preserves its relative path in `content.value.source_path`. Symlinks and special files are skipped. Discovery and uploads run together with four uploads by default. Use `--jobs` to set concurrency from one to eight, `--url` for another server, and `--storage-location` to choose a configured location.
+
+Put the session directory outside the source folder. After interruption, rerun with the same folder, session directory, URL, and storage location. Stowpot returns the committed offset and the client checks remaining chunks against its saved hashes before uploading. Keep unfinished source files in place with their original bytes and modification time. A new session imports new items.
+
+The client writes JSON Lines to stdout with per-file status and a final summary. `processing_files` are fully uploaded and awaiting scan clearance. Rerunning the same session refreshes their status without reuploading completed files. Failed entries produce a nonzero exit code.
+
+## Scan and download files
+
+Run a ClamAV daemon (`clamd`) on a private interface reachable from the worker. Set `AlertExceedsMax yes` and `AlertEncrypted yes` in `clamd.conf` so skipped content is flagged. Configure `StreamMaxLength` and `MaxFileSize` at least as high as the worker's `STOWPOT_SCAN_MAX_BYTES`. The worker defaults to 100 MiB per file and ClamAV's engine ceiling is just under 2 GiB. Files beyond the configured scan limit stay private and report `scan_limit`. [ClamAV configuration reference](https://github.com/Cisco-Talos/clamav/blob/main/etc/clamd.conf.sample)
+
+Run the worker with the same database and storage settings as the API. Use a private TCP address for the scanner. On a local host with `clamd` listening on port 3310, run:
+
+```sh
+cargo run --locked -- scan --clamd 127.0.0.1:3310
+```
+
+The Compose `workers` profile starts ClamAV and its scan worker. The first startup downloads signature databases. To use a separate daemon, run `docker compose run --rm stowpot scan --clamd PRIVATE_CLAMD_HOST:3310` with the daemon reachable from the Compose network. Add `--once` to process at most one queued file. The worker retries transient failures. An administrator can call `POST /v1/assets/{id}/scan-retry` after resolving a failed scan.
+
+Retrieve a cleared original with authenticated `GET /v1/assets/{id}/content`. The route serves a download and supports a single HTTP byte range. Asset metadata includes the SHA-256 digest of the bytes the scanner cleared.
+
+## Generate private thumbnails
+
+A successful scan queues a thumbnail job. Run the thumbnail worker with the same database and storage settings as the API. Compose includes libvips in the image. Native runs require the `vips` executable on PATH or an absolute path in `STOWPOT_VIPS`.
+
+```sh
+docker compose run --rm stowpot thumbnail
+```
+
+For a native worker, run `cargo run --locked -- thumbnail`. Add `--once` to process at most one job. Supported JPEG, PNG, and WebP files get a JPEG preview with metadata stripped and the longest side at most 512 pixels. The worker preserves aspect ratio and does not upscale. Inputs are limited to 64 MiB, 64 megapixels, and 32,768 pixels per side. The default processing timeout is 60 seconds and can be set with `STOWPOT_THUMBNAIL_TIMEOUT_SECONDS`.
+
+Use authenticated `GET /v1/assets/{id}/thumbnail` or MCP `get_asset_thumbnail` for progress, dimensions, and the preview URL once ready. The image is available through authenticated `GET /v1/assets/{id}/thumbnail/content` or the MCP `read_asset_thumbnail` image result.
+
+## Extract searchable file metadata and text
+
+A successful scan queues extraction. Run the worker with the same database and storage settings as the API. Compose includes ExifTool and Poppler. For a native run, install `exiftool` and Poppler's `pdftotext` and put them on PATH or set `STOWPOT_EXIFTOOL` and `STOWPOT_PDFTOTEXT` to their executable paths.
+
+```sh
+docker compose run --rm stowpot extract
+cargo run --locked -- extract
+```
+
+Add `--once` to process at most one job. The worker reads embedded EXIF, IPTC, and XMP tags from JPEG, PNG, and WebP where present. It extracts UTF-8 text from `.txt`, `.md`, and `.markdown` files, the text layer of PDFs, and the main document body of DOCX files.
+
+Asset extraction accepts up to 128 MiB per image, PDF, or DOCX, subject to the upload and scan limits. DOCX document XML is capped at 8 MiB uncompressed. Embedded metadata output is capped at 64 KiB. Text is capped at 256 KiB and reports `truncated` when it exceeds that limit. The worker timeout defaults to 60 seconds and can be set with `STOWPOT_EXTRACTION_TIMEOUT_SECONDS`.
+
+## Recognize text in images and scanned PDFs
+
+The OCR worker processes cleared files using local Tesseract. Run it with the same database and storage settings as the API. Compose includes Tesseract with the English model and the required Poppler tools. A native worker needs `tesseract`, `pdftotext`, and `pdftoppm` on PATH. Set `STOWPOT_TESSERACT`, `STOWPOT_PDFTOTEXT`, or `STOWPOT_PDFTOPPM` to use explicit executable paths.
+
+```sh
+docker compose run --rm stowpot ocr
+cargo run --locked -- ocr
+```
+
+Add `--once` to process at most one job. To use other installed Tesseract models, set `STOWPOT_OCR_LANGUAGES` to a value such as `eng+swe`. Set `STOWPOT_TESSDATA` if the language files are outside Tesseract's default model directory.
+
+OCR accepts JPEG, PNG, WebP, and PDF inputs up to 128 MiB. Images are limited to 32 megapixels and 12,000 pixels per side. The worker inspects the first 20 PDF pages and renders pages whose embedded text contains no letters or numbers. The embedded-text probe is capped at 1 MiB. Each job has a 120-second default timeout, configurable through `STOWPOT_OCR_TIMEOUT_SECONDS`, and a separate 256 KiB output limit. The `ocr.truncated` flag reports when a page, probe, or text limit was reached.
+
+Use authenticated `GET /v1/assets/{id}/extraction` or MCP `get_asset_extraction` for status and metadata. Set `include_text=true` to retrieve extracted document text and the recognized text in `ocr.text`. `GET /v1/items?q=...` and MCP `list_items` search current item content, cleared filenames, embedded metadata, document text, and OCR text. Each source is matched independently. Results appear once per item and retain the same cursor ordering and content-type filters.
+
+## Play private audio
+
+The audio worker creates an AAC-LC M4A playback copy after scan clearance. It preserves mono and downmixes multichannel sources to stereo. Supported inputs include WAV, FLAC, MP3, ADTS AAC, Ogg audio, and audio-only MP4, Matroska, and WebM files. The copy has a front-loaded MP4 index for progressive playback and seeking. The original remains available through the authenticated download route.
+
+Run the worker with the same database and storage settings as the API. Compose includes FFmpeg and FFprobe. For native runs, install the two executables on PATH or set `STOWPOT_FFMPEG` and `STOWPOT_FFPROBE`.
+
+```sh
+docker compose run --rm stowpot audio
+cargo run --locked -- audio
+```
+
+Add `--once` to process at most one job. Each worker handles one job at a time. Input is capped at 512 MiB and four hours, subject to the upload and scan limits, and output is capped at 256 MiB. The timeout defaults to 300 seconds and can be set with `STOWPOT_AUDIO_TIMEOUT_SECONDS`.
+
+Read playback status, channel count, and duration with authenticated `GET /v1/assets/{id}/audio` or MCP `get_asset_audio`. When the rendition is ready, its `href` serves private `audio/mp4` with single HTTP byte ranges. Send the bearer token on playback and range requests.
+
+## Play private video
+
+The video worker encodes cleared MP4, Matroska/WebM, and Ogg video as on-demand HLS with H.264, AAC when the source has audio, and fragmented MP4 segments. It fits eligible renditions within the 720p, 1080p, and 2160p bounding boxes, preserves display orientation and aspect ratio, and never increases either source dimension. Smaller videos get a source-sized or smaller rendition. Output is capped at 30 frames per second.
+
+Run the worker with the same database and storage settings as the API. Compose includes FFmpeg and FFprobe. For native runs, install FFmpeg with `libx264` support and put both executables on PATH. Set `STOWPOT_FFMPEG` and `STOWPOT_FFPROBE` for explicit executable paths.
+
+```sh
+docker compose run --rm stowpot video
+cargo run --locked -- video
+```
+
+Add `--once` to process at most one job. Inputs are limited to 512 MiB and 30 minutes. The worker caps each rendition at 4 GiB. The default processing timeout is 30 minutes and can be set with `STOWPOT_VIDEO_TIMEOUT_SECONDS`.
+
+Use authenticated `GET /v1/assets/{id}/video` or MCP `get_asset_video` for status and the master playlist path. The master lists each completed variant as it becomes available, starting with the smallest. Send the bearer token on every playlist, initialization file, and segment request.
 
 ## Run checks locally
 
@@ -91,7 +206,7 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
-Set `STOWPOT_TEST_DATABASE_URL` to a disposable PostgreSQL database to run the transport and persistence integration tests. They create workspaces and credentials and apply the database migrations.
+Set `STOWPOT_TEST_DATABASE_URL` to a disposable PostgreSQL database to run the transport and persistence integration tests. They create test schemas and credentials and apply the database migrations. Media tests also use local libvips, ExifTool, Poppler, Tesseract with the English model, and FFmpeg.
 
 ```sh
 cargo test --locked --test transport -- --ignored
@@ -103,7 +218,7 @@ cargo test --locked --test transport -- --ignored
 cargo run --locked --bin stowpot-bench -- --requests 1000 --concurrency 8
 ```
 
-Use `--item ITEM_ID` for direct fetch or `--query TEXT` for search. Record machine and dataset details alongside runs you intend to compare.
+Use `--item ITEM_ID` for direct fetch or `--query TEXT` for search. Add `--mcp` to measure the equivalent MCP tool calls. The JSON report identifies the transport and counts MCP tool errors as failures even when the HTTP response succeeds. Record machine and dataset details alongside runs you intend to compare.
 
 ## License
 

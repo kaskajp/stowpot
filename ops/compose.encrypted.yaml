@@ -1,0 +1,31 @@
+x-worker-scratch: &worker-scratch
+  read_only: true
+  tmpfs:
+    - /tmp:mode=1777,size=256m
+
+services:
+  scan: *worker-scratch
+  thumbnail: *worker-scratch
+  extract: *worker-scratch
+  ocr: *worker-scratch
+  audio: *worker-scratch
+  video: *worker-scratch
+  purge: *worker-scratch
+  clamd:
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777,size=768m
+
+volumes:
+  postgres_data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${STOWPOT_ENCRYPTED_DATA:?Mount the encrypted filesystem and set its absolute path}/postgres
+  assets_data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${STOWPOT_ENCRYPTED_DATA:?Mount the encrypted filesystem and set its absolute path}/assets

@@ -1,14 +1,26 @@
 use crate::{
+    asset_revisions,
     assets::{self, Asset, AssetInput, UploadChunk},
+    audio::{self, Audio},
     content_types::{self, ContentType, TypeInput, TypeSummary},
     credentials::{self, Principal},
+    download,
     error::Error,
-    ids::{AssetId, ContentTypeId, ItemId, TokenId, UserId},
+    extraction::{self, Extraction},
+    grants::{self, IssuedGrant, Kind},
+    ids::{
+        AssetId, AuditEventId, ContentTypeId, ItemId, MediaGrantId, TokenId, UserId, VideoVariantId,
+    },
     items::{self, CreateOutcome, Item, ItemInput, ItemPage, ListInput},
+    lifecycle::{self, Archive, AuditEvent, Retention, TrashedAsset},
     mcp::CmsTools,
+    metrics::{self, HttpMetrics},
+    oauth::{self, OAuth},
     pagination::{Page, PageQuery},
     storage::{Locations, Storage},
+    thumbnails::{self, Thumbnail},
     users::{self, NewUser, User, UserAccess},
+    video::{self, Video},
 };
 use axum::{
     Extension, Json, Router,
@@ -34,24 +46,85 @@ const MAX_REQUEST_BYTES: usize = 96 * 1024;
 const IDEMPOTENCY_KEY: &str = "idempotency-key";
 
 pub fn router(pool: PgPool, storage: Storage) -> Router {
+    router_with_media_grants(pool, storage, false)
+}
+
+#[derive(Clone, Copy)]
+struct MediaGrantsEnabled(bool);
+
+pub fn router_with_media_grants(pool: PgPool, storage: Storage, media_grants: bool) -> Router {
+    router_with_options(pool, storage, media_grants, None, None)
+}
+
+pub fn router_with_options(
+    pool: PgPool,
+    storage: Storage,
+    media_grants: bool,
+    oauth: Option<OAuth>,
+    public_url: Option<&reqwest::Url>,
+) -> Router {
     let mcp_pool = pool.clone();
     let mcp_storage = storage.clone();
-    let config = StreamableHttpServerConfig::default()
+    let mut config = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)
         .with_json_response(true)
         .with_max_request_body_bytes(MAX_REQUEST_BYTES)
         .enforce_origin_validation();
+    if let Some(host) = public_url.and_then(reqwest::Url::host_str) {
+        config.allowed_hosts.push(host.to_owned());
+    }
     let mcp = StreamableHttpService::new(
-        move || Ok(CmsTools::new(mcp_pool.clone(), mcp_storage.clone())),
+        move || {
+            Ok(CmsTools::new(
+                mcp_pool.clone(),
+                mcp_storage.clone(),
+                media_grants,
+            ))
+        },
         LocalSessionManager::default().into(),
         config,
     );
 
     let protected = Router::new()
+        .route("/v1/metrics", get(get_metrics))
+        .route("/v1/audit-events", get(list_audit))
         .route("/v1/items", get(list_items).post(create_item))
         .route("/v1/items/{id}", get(get_item).put(revise_item))
+        .route(
+            "/v1/items/{id}/archive",
+            post(archive_item).delete(restore_item),
+        )
         .route("/v1/items/{id}/assets", get(list_assets).post(create_asset))
-        .route("/v1/assets/{id}", get(get_asset).patch(upload_chunk))
+        .route(
+            "/v1/assets/{id}",
+            get(get_asset).patch(upload_chunk).delete(trash_asset),
+        )
+        .route("/v1/assets/{id}/restore", post(restore_asset))
+        .route(
+            "/v1/assets/{id}/revisions",
+            get(list_asset_revisions).post(begin_replacement),
+        )
+        .route("/v1/assets/{id}/media-grants", post(issue_media_grant))
+        .route("/v1/media-grants/{id}", delete(revoke_media_grant))
+        .route("/v1/assets/{id}/purge", post(purge_asset))
+        .route("/v1/trash", get(list_trash))
+        .route(
+            "/v1/settings/trash-retention",
+            get(get_retention).put(set_retention),
+        )
+        .route("/v1/assets/{id}/content", get(download_asset))
+        .route("/v1/assets/{id}/audio", get(get_audio))
+        .route("/v1/assets/{id}/audio/content", get(read_audio))
+        .route("/v1/assets/{id}/video", get(get_video))
+        .route("/v1/assets/{id}/video/master.m3u8", get(get_video_master))
+        .route(
+            "/v1/assets/{id}/video/{variant}/{part}",
+            get(read_video_part),
+        )
+        .route("/v1/assets/{id}/extraction", get(get_extraction))
+        .route("/v1/assets/{id}/thumbnail", get(get_thumbnail))
+        .route("/v1/assets/{id}/thumbnail/content", get(read_thumbnail))
+        .route("/v1/assets/{id}/scan-retry", post(retry_asset_scan))
         .route("/v1/storage-locations", get(list_storage_locations))
         .route("/v1/content-types", get(list_types).post(create_type))
         .route("/v1/content-types/{id}", get(get_type).put(revise_type))
@@ -59,26 +132,219 @@ pub fn router(pool: PgPool, storage: Storage) -> Router {
         .route("/v1/users/{id}", get(get_user))
         .route("/v1/users/{id}/access", put(update_user_access))
         .route("/v1/users/{id}/tokens", post(issue_token))
+        .route(
+            "/v1/users/{id}/oauth-invitations",
+            post(issue_oauth_invitation),
+        )
         .route("/v1/tokens/{id}", delete(revoke_token))
         .route_service("/mcp", mcp)
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
         .route_layer(middleware::from_fn_with_state(pool.clone(), authenticate));
 
-    Router::new()
+    let mut app = Router::new()
         .route("/healthz", get(health))
         .route("/openapi.yaml", get(openapi))
-        .merge(protected)
+        .merge(protected);
+    if oauth.is_some() {
+        app = app
+            .route("/.well-known/oauth-protected-resource", get(oauth_metadata))
+            .route(
+                "/.well-known/oauth-protected-resource/mcp",
+                get(oauth_metadata),
+            )
+            .route(
+                "/v1/oauth/invitations/redeem",
+                post(redeem_oauth_invitation),
+            );
+    }
+    if media_grants {
+        app = app.merge(
+            Router::new()
+                .route(
+                    "/v1/media-grants/{token}/content",
+                    get(granted_content).options(grant_preflight),
+                )
+                .route(
+                    "/v1/media-grants/{token}/video/master.m3u8",
+                    get(granted_master).options(grant_preflight),
+                )
+                .route(
+                    "/v1/media-grants/{token}/video/{variant}/{part}",
+                    get(granted_video_part).options(grant_preflight),
+                )
+                .layer(middleware::from_fn(grant_response)),
+        );
+    }
+    app.layer(Extension(MediaGrantsEnabled(media_grants)))
+        .layer(Extension(oauth))
         .layer(Extension(storage))
         .layer(middleware::from_fn(trace_request))
+        .layer(Extension(HttpMetrics::default()))
         .with_state(pool)
 }
 
-async fn authenticate(State(pool): State<PgPool>, mut request: Request, next: Next) -> Response {
+async fn issue_media_grant(
+    State(pool): State<PgPool>,
+    Extension(principal): Extension<Principal>,
+    Extension(enabled): Extension<MediaGrantsEnabled>,
+    path: Result<Path<AssetId>, axum::extract::rejection::PathRejection>,
+    body: Result<Json<grants::Input>, JsonRejection>,
+) -> Result<(StatusCode, Json<IssuedGrant>), Error> {
+    let Path(id) = path.map_err(|_| Error::Invalid("invalid asset ID"))?;
+    let Json(input) = body.map_err(json_error)?;
+    let grant = grants::issue(&pool, enabled.0, principal, id, input).await?;
+    Ok((StatusCode::CREATED, Json(grant)))
+}
+
+async fn begin_replacement(
+    State(pool): State<PgPool>,
+    Extension(storage): Extension<Storage>,
+    Extension(principal): Extension<Principal>,
+    path: Result<Path<AssetId>, axum::extract::rejection::PathRejection>,
+    headers: HeaderMap,
+    body: Result<Json<AssetInput>, JsonRejection>,
+) -> Result<Response, Error> {
+    let Path(id) = path.map_err(|_| Error::Invalid("invalid asset ID"))?;
+    let Json(input) = body.map_err(json_error)?;
+    let key = idempotency_key(&headers)?.ok_or(Error::Invalid(
+        "Idempotency-Key is required for replacements",
+    ))?;
+    let outcome = asset_revisions::create(&pool, &storage, principal, id, input, key).await?;
+    Ok(match outcome {
+        assets::CreateOutcome::Created(asset) => {
+            let location = format!("/v1/assets/{}", asset.id);
+            (
+                StatusCode::CREATED,
+                [(header::LOCATION, location)],
+                Json(asset),
+            )
+                .into_response()
+        }
+        assets::CreateOutcome::Replayed(asset) => Json(asset).into_response(),
+    })
+}
+
+async fn list_asset_revisions(
+    State(pool): State<PgPool>,
+    Extension(principal): Extension<Principal>,
+    path: Result<Path<AssetId>, axum::extract::rejection::PathRejection>,
+    query: Result<Query<PageQuery<AssetId>>, axum::extract::rejection::QueryRejection>,
+) -> Result<Json<Page<Asset, AssetId>>, Error> {
+    let Path(id) = path.map_err(|_| Error::Invalid("invalid asset ID"))?;
+    let Query(page) = query.map_err(|_| Error::Invalid("invalid revision page query"))?;
+    asset_revisions::list(&pool, principal, id, page)
+        .await
+        .map(Json)
+}
+
+async fn revoke_media_grant(
+    State(pool): State<PgPool>,
+    Extension(principal): Extension<Principal>,
+    path: Result<Path<MediaGrantId>, axum::extract::rejection::PathRejection>,
+) -> Result<StatusCode, Error> {
+    let Path(id) = path.map_err(|_| Error::Invalid("invalid media grant ID"))?;
+    grants::revoke(&pool, principal, id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn grant_preflight() -> StatusCode {
+    StatusCode::NO_CONTENT
+}
+
+async fn grant_response(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    for (name, value) in [
+        (header::CACHE_CONTROL, "no-store"),
+        (
+            header::HeaderName::from_static("referrer-policy"),
+            "no-referrer",
+        ),
+        (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+        (header::ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS"),
+        (header::ACCESS_CONTROL_ALLOW_HEADERS, "Range"),
+        (
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            "Accept-Ranges, Content-Range",
+        ),
+    ] {
+        response
+            .headers_mut()
+            .insert(name, header::HeaderValue::from_static(value));
+    }
+    response
+}
+
+async fn granted_content(
+    State(pool): State<PgPool>,
+    Extension(storage): Extension<Storage>,
+    path: Result<Path<String>, axum::extract::rejection::PathRejection>,
+    headers: HeaderMap,
+) -> Result<Response, Error> {
+    let Path(token) = path.map_err(|_| Error::Unauthenticated)?;
+    let grant = grants::resolve(&pool, &token).await?;
+    match grant.kind {
+        Kind::Thumbnail => {
+            let jpeg = thumbnails::read(&pool, &storage, grant.principal, grant.asset_id).await?;
+            Ok(thumbnail_response(jpeg))
+        }
+        Kind::Audio => audio::read(&pool, &storage, grant.principal, grant.asset_id, headers).await,
+        Kind::Video => Err(Error::Unauthenticated),
+    }
+}
+
+async fn granted_master(
+    State(pool): State<PgPool>,
+    path: Result<Path<String>, axum::extract::rejection::PathRejection>,
+) -> Result<Response, Error> {
+    let Path(token) = path.map_err(|_| Error::Unauthenticated)?;
+    let grant = grants::resolve(&pool, &token).await?;
+    if grant.kind != Kind::Video {
+        return Err(Error::Unauthenticated);
+    }
+    video::master(&pool, grant.principal, grant.asset_id).await
+}
+
+async fn granted_video_part(
+    State(pool): State<PgPool>,
+    Extension(storage): Extension<Storage>,
+    path: Result<Path<(String, VideoVariantId, String)>, axum::extract::rejection::PathRejection>,
+    headers: HeaderMap,
+) -> Result<Response, Error> {
+    let Path((token, variant, part)) = path.map_err(|_| Error::Unauthenticated)?;
+    let grant = grants::resolve(&pool, &token).await?;
+    if grant.kind != Kind::Video {
+        return Err(Error::Unauthenticated);
+    }
+    video::read(
+        &pool,
+        &storage,
+        grant.principal,
+        grant.asset_id,
+        variant,
+        &part,
+        headers,
+    )
+    .await
+}
+
+async fn authenticate(
+    State(pool): State<PgPool>,
+    Extension(oauth): Extension<Option<OAuth>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
     let header = request
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok());
-    let mut response = match credentials::authenticate(&pool, header).await {
+    let local = header
+        .and_then(|value| value.split_once(' '))
+        .is_some_and(|(_, token)| token.starts_with("stowpot_"));
+    let authentication = match oauth.as_ref() {
+        Some(oauth) if !local && header.is_some() => oauth.authenticate(&pool, header).await,
+        _ => credentials::authenticate(&pool, header).await,
+    };
+    let mut response = match authentication {
         Ok(principal) => {
             request.extensions_mut().insert(principal);
             next.run(request).await
@@ -89,13 +355,21 @@ async fn authenticate(State(pool): State<PgPool>, mut request: Request, next: Ne
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("no-store"),
     );
+    if response.status() == StatusCode::UNAUTHORIZED
+        && let Some(oauth) = oauth
+    {
+        response
+            .headers_mut()
+            .insert(header::WWW_AUTHENTICATE, oauth.challenge());
+    }
     response
 }
 
 async fn trace_request(request: Request, next: Next) -> Response {
-    let route = request
-        .extensions()
-        .get::<MatchedPath>()
+    let matched = request.extensions().get::<MatchedPath>().cloned();
+    let metrics = request.extensions().get::<HttpMetrics>().cloned();
+    let route = matched
+        .as_ref()
         .map(MatchedPath::as_str)
         .unwrap_or("<unmatched>");
     let request_id = Uuid::now_v7();
@@ -104,7 +378,18 @@ async fn trace_request(request: Request, next: Next) -> Response {
         let start = Instant::now();
         let response = next.run(request).await;
         let status = response.status();
-        let elapsed_ms = start.elapsed().as_secs_f64() * 1_000.0;
+        let seconds = start.elapsed().as_secs_f64();
+        let elapsed_ms = seconds * 1_000.0;
+        if let Some(metrics) = metrics {
+            metrics.observe(
+                matched
+                    .as_ref()
+                    .map(MatchedPath::as_str)
+                    .unwrap_or("<unmatched>"),
+                status.as_u16(),
+                seconds,
+            );
+        }
         if status.is_server_error() {
             tracing::error!(status = status.as_u16(), elapsed_ms, "request failed");
         } else {
@@ -114,6 +399,34 @@ async fn trace_request(request: Request, next: Next) -> Response {
     }
     .instrument(span)
     .await
+}
+
+async fn get_metrics(
+    State(pool): State<PgPool>,
+    Extension(principal): Extension<Principal>,
+    Extension(storage): Extension<Storage>,
+    Extension(metrics): Extension<HttpMetrics>,
+) -> Result<Response, Error> {
+    let body = metrics::render(&pool, principal, &storage, &metrics).await?;
+    Ok((
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
+    )
+        .into_response())
+}
+
+async fn list_audit(
+    State(pool): State<PgPool>,
+    Extension(principal): Extension<Principal>,
+    query: Result<Query<PageQuery<AuditEventId>>, axum::extract::rejection::QueryRejection>,
+) -> Result<Json<Page<AuditEvent, AuditEventId>>, Error> {
+    let Query(page) = query.map_err(|_| Error::Invalid("invalid audit page query"))?;
+    lifecycle::list_audit(&pool, principal, page)
+        .await
+        .map(Json)
 }
 
 async fn health(State(pool): State<PgPool>) -> impl IntoResponse {
@@ -210,6 +523,207 @@ async fn get_asset(
 ) -> Result<Json<Asset>, Error> {
     let Path(id) = path.map_err(|_| Error::Invalid("invalid asset ID"))?;
     assets::get(&pool, principal, id).await.map(Json)
+}
+
+async fn download_asset(
+    State(pool): State<PgPool>,
+    Extension(storage): Extension<Storage>,
+    Extension(principal): Extension<Principal>,
+    path: Result<Path<AssetId>, axum::extract::rejection::PathRejection>,
+    headers: HeaderMap,
+) -> Result<Response, Error> {
+    let Path(id) = path.map_err(|_| Error::Invalid("invalid asset ID"))?;
+    let asset = assets::get(&pool, principal, id).await?;
+    download::serve(&storage, asset, headers).await
+}
+
+async fn get_audio(
+    State(pool): State<PgPool>,
+    Extension(principal): Extension<Principal>,
+    path: Result<Path<AssetId>, axum::extract::rejection::PathRejection>,
+) -> Result<Json<Audio>, Error> {
+    let Path(id) = path.map_err(|_| Error::Invalid("invalid asset ID"))?;
+    audio::get(&pool, principal, id).await.map(Json)
+}
+
+async fn archive_item(
+    State(pool): State<PgPool>,
+    Extension(principal): Extension<Principal>,
+    path: Result<Path<ItemId>, axum::extract::rejection::PathRejection>,
+) -> Result<Json<Item>, Error> {
+    let Path(id) = path.map_err(|_| Error::Invalid("invalid item ID"))?;
+    lifecycle::set_archive(&pool, principal, id, Archive::Archive)
+        .await
+        .map(Json)
+}
+
+async fn restore_item(
+    State(pool): State<PgPool>,
+    Extension(principal): Extension<Principal>,
+    path: Result<Path<ItemId>, axum::extract::rejection::PathRejection>,
+) -> Result<Json<Item>, Error> {
+    let Path(id) = path.map_err(|_| Error::Invalid("invalid item ID"))?;
+    lifecycle::set_archive(&pool, principal, id, Archive::Restore)
+        .await
+        .map(Json)
+}
+
+async fn trash_asset(
+    State(pool): State<PgPool>,
+    Extension(principal): Extension<Principal>,
+    path: Result<Path<AssetId>, axum::extract::rejection::PathRejection>,
+) -> Result<Json<TrashedAsset>, Error> {
+    let Path(id) = path.map_err(|_| Error::Invalid("invalid asset ID"))?;
+    lifecycle::trash(&pool, principal, id).await.map(Json)
+}
+
+async fn restore_asset(
+    State(pool): State<PgPool>,
+    Extension(principal): Extension<Principal>,
+    path: Result<Path<AssetId>, axum::extract::rejection::PathRejection>,
+) -> Result<Json<Asset>, Error> {
+    let Path(id) = path.map_err(|_| Error::Invalid("invalid asset ID"))?;
+    lifecycle::restore(&pool, principal, id).await.map(Json)
+}
+
+async fn purge_asset(
+    State(pool): State<PgPool>,
+    Extension(principal): Extension<Principal>,
+    path: Result<Path<AssetId>, axum::extract::rejection::PathRejection>,
+) -> Result<StatusCode, Error> {
+    let Path(id) = path.map_err(|_| Error::Invalid("invalid asset ID"))?;
+    lifecycle::request_purge(&pool, principal, id).await?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+async fn list_trash(
+    State(pool): State<PgPool>,
+    Extension(principal): Extension<Principal>,
+    query: Result<Query<PageQuery<AssetId>>, axum::extract::rejection::QueryRejection>,
+) -> Result<Json<Page<TrashedAsset, AssetId>>, Error> {
+    let Query(page) = query.map_err(|_| Error::Invalid("invalid trash page query"))?;
+    lifecycle::list_trash(&pool, principal, page)
+        .await
+        .map(Json)
+}
+
+async fn get_retention(
+    State(pool): State<PgPool>,
+    Extension(principal): Extension<Principal>,
+) -> Result<Json<Retention>, Error> {
+    lifecycle::retention(&pool, principal).await.map(Json)
+}
+
+async fn set_retention(
+    State(pool): State<PgPool>,
+    Extension(principal): Extension<Principal>,
+    body: Result<Json<Retention>, JsonRejection>,
+) -> Result<Json<Retention>, Error> {
+    let Json(retention) = body.map_err(json_error)?;
+    lifecycle::set_retention(&pool, principal, retention)
+        .await
+        .map(Json)
+}
+
+async fn read_audio(
+    State(pool): State<PgPool>,
+    Extension(storage): Extension<Storage>,
+    Extension(principal): Extension<Principal>,
+    path: Result<Path<AssetId>, axum::extract::rejection::PathRejection>,
+    headers: HeaderMap,
+) -> Result<Response, Error> {
+    let Path(id) = path.map_err(|_| Error::Invalid("invalid asset ID"))?;
+    audio::read(&pool, &storage, principal, id, headers).await
+}
+
+async fn get_video(
+    State(pool): State<PgPool>,
+    Extension(principal): Extension<Principal>,
+    path: Result<Path<AssetId>, axum::extract::rejection::PathRejection>,
+) -> Result<Json<Video>, Error> {
+    let Path(id) = path.map_err(|_| Error::Invalid("invalid asset ID"))?;
+    video::get(&pool, principal, id).await.map(Json)
+}
+
+async fn get_video_master(
+    State(pool): State<PgPool>,
+    Extension(principal): Extension<Principal>,
+    path: Result<Path<AssetId>, axum::extract::rejection::PathRejection>,
+) -> Result<Response, Error> {
+    let Path(id) = path.map_err(|_| Error::Invalid("invalid asset ID"))?;
+    video::master(&pool, principal, id).await
+}
+
+async fn read_video_part(
+    State(pool): State<PgPool>,
+    Extension(storage): Extension<Storage>,
+    Extension(principal): Extension<Principal>,
+    path: Result<Path<(AssetId, VideoVariantId, String)>, axum::extract::rejection::PathRejection>,
+    headers: HeaderMap,
+) -> Result<Response, Error> {
+    let Path((asset, variant, part)) =
+        path.map_err(|_| Error::Invalid("invalid video part path"))?;
+    video::read(&pool, &storage, principal, asset, variant, &part, headers).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExtractionQuery {
+    #[serde(default)]
+    include_text: bool,
+}
+
+async fn get_extraction(
+    State(pool): State<PgPool>,
+    Extension(principal): Extension<Principal>,
+    path: Result<Path<AssetId>, axum::extract::rejection::PathRejection>,
+    query: Result<Query<ExtractionQuery>, axum::extract::rejection::QueryRejection>,
+) -> Result<Json<Extraction>, Error> {
+    let Path(id) = path.map_err(|_| Error::Invalid("invalid asset ID"))?;
+    let Query(query) = query.map_err(|_| Error::Invalid("invalid extraction query"))?;
+    extraction::get(&pool, principal, id, query.include_text)
+        .await
+        .map(Json)
+}
+
+async fn get_thumbnail(
+    State(pool): State<PgPool>,
+    Extension(principal): Extension<Principal>,
+    path: Result<Path<AssetId>, axum::extract::rejection::PathRejection>,
+) -> Result<Json<Thumbnail>, Error> {
+    let Path(id) = path.map_err(|_| Error::Invalid("invalid asset ID"))?;
+    thumbnails::get(&pool, principal, id).await.map(Json)
+}
+
+async fn read_thumbnail(
+    State(pool): State<PgPool>,
+    Extension(storage): Extension<Storage>,
+    Extension(principal): Extension<Principal>,
+    path: Result<Path<AssetId>, axum::extract::rejection::PathRejection>,
+) -> Result<Response, Error> {
+    let Path(id) = path.map_err(|_| Error::Invalid("invalid asset ID"))?;
+    let jpeg = thumbnails::read(&pool, &storage, principal, id).await?;
+    Ok(thumbnail_response(jpeg))
+}
+
+fn thumbnail_response(jpeg: Vec<u8>) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "image/jpeg"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        jpeg,
+    )
+        .into_response()
+}
+
+async fn retry_asset_scan(
+    State(pool): State<PgPool>,
+    Extension(principal): Extension<Principal>,
+    path: Result<Path<AssetId>, axum::extract::rejection::PathRejection>,
+) -> Result<Json<Asset>, Error> {
+    let Path(id) = path.map_err(|_| Error::Invalid("invalid asset ID"))?;
+    assets::retry_scan(&pool, principal, id).await.map(Json)
 }
 
 async fn list_assets(
@@ -486,12 +1000,13 @@ impl IntoResponse for Error {
             | Self::AssetNotFound
             | Self::TokenNotFound => StatusCode::NOT_FOUND,
             Self::Conflict(_) | Self::UploadOffset(_) => StatusCode::CONFLICT,
+            Self::RangeNotSatisfiable(_) => StatusCode::RANGE_NOT_SATISFIABLE,
             Self::UploadBody => StatusCode::BAD_REQUEST,
             Self::UploadTimeout => StatusCode::REQUEST_TIMEOUT,
-            Self::UploadBusy | Self::StorageUnavailable => StatusCode::SERVICE_UNAVAILABLE,
-            Self::Storage(ref error) if error.kind() == std::io::ErrorKind::StorageFull => {
-                StatusCode::INSUFFICIENT_STORAGE
+            Self::UploadBusy | Self::StorageUnavailable | Self::IdentityProviderUnavailable => {
+                StatusCode::SERVICE_UNAVAILABLE
             }
+            Self::StorageFull => StatusCode::INSUFFICIENT_STORAGE,
             Self::StorageInconsistent | Self::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
             Self::Database(_) | Self::Serialization(_) | Self::Entropy => {
                 StatusCode::INTERNAL_SERVER_ERROR
@@ -504,6 +1019,59 @@ impl IntoResponse for Error {
                 header::HeaderValue::from_static("Bearer"),
             );
         }
+        if let Self::RangeNotSatisfiable(size) = self
+            && let Ok(value) = format!("bytes */{size}").parse()
+        {
+            response.headers_mut().insert(header::CONTENT_RANGE, value);
+        }
         response
     }
+}
+
+async fn oauth_metadata(Extension(oauth): Extension<Option<OAuth>>) -> Response {
+    oauth.map_or_else(
+        || StatusCode::NOT_FOUND.into_response(),
+        |oauth| Json(oauth.metadata()).into_response(),
+    )
+}
+
+async fn issue_oauth_invitation(
+    State(pool): State<PgPool>,
+    Extension(oauth): Extension<Option<OAuth>>,
+    Extension(principal): Extension<Principal>,
+    path: Result<Path<UserId>, axum::extract::rejection::PathRejection>,
+    body: Result<Json<oauth::InvitationInput>, JsonRejection>,
+) -> Result<(StatusCode, Json<oauth::Invitation>), Error> {
+    let oauth = oauth.ok_or(Error::Forbidden("OAuth is disabled"))?;
+    let Path(id) = path.map_err(|_| Error::Invalid("invalid user ID"))?;
+    let Json(input) = body.map_err(json_error)?;
+    let invitation = oauth::invite(&pool, principal, id, &input.subject, oauth.issuer()).await?;
+    Ok((StatusCode::CREATED, Json(invitation)))
+}
+
+async fn redeem_oauth_invitation(
+    State(pool): State<PgPool>,
+    Extension(oauth): Extension<Option<OAuth>>,
+    headers: HeaderMap,
+    body: Result<Json<oauth::RedeemInput>, JsonRejection>,
+) -> Result<Response, Error> {
+    let oauth = oauth.ok_or(Error::NotFound)?;
+    let Json(input) = body.map_err(json_error)?;
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|token| token.to_str().ok());
+    let mut response = match oauth.redeem(&pool, token, &input.code).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => error.into_response(),
+    };
+    if response.status() == StatusCode::UNAUTHORIZED {
+        response
+            .headers_mut()
+            .insert(header::WWW_AUTHENTICATE, oauth.challenge());
+    }
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    Ok(response)
 }

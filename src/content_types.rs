@@ -2,6 +2,7 @@ use crate::{
     credentials::Principal,
     error::Error,
     ids::{CmsId, ContentTypeId, ItemId},
+    lifecycle,
     pagination::{Page, PageQuery, page_limit},
 };
 use chrono::{DateTime, Utc};
@@ -105,6 +106,14 @@ pub(crate) async fn create(
         input,
     )
     .await?;
+    lifecycle::audit(
+        &mut transaction,
+        principal.workspace_id,
+        Some(principal.user_id),
+        "content_type_created",
+        id.into(),
+    )
+    .await?;
     transaction.commit().await?;
     tracing::info!(
         actor_id = %principal.user_id,
@@ -193,6 +202,14 @@ pub(crate) async fn revise(
         version,
         created_at,
         input,
+    )
+    .await?;
+    lifecycle::audit(
+        &mut transaction,
+        principal.workspace_id,
+        Some(principal.user_id),
+        "content_type_revised",
+        id.into(),
     )
     .await?;
     transaction.commit().await?;

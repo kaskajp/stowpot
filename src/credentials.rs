@@ -14,9 +14,10 @@ const TOKEN_BYTES: usize = 32;
 pub(crate) struct Principal {
     pub(crate) workspace_id: CmsId,
     pub(crate) user_id: UserId,
-    can_write: bool,
-    can_manage_types: bool,
-    can_administer: bool,
+    pub(crate) token_id: Option<TokenId>,
+    pub(crate) can_write: bool,
+    pub(crate) can_manage_types: bool,
+    pub(crate) can_administer: bool,
 }
 
 impl Principal {
@@ -97,7 +98,7 @@ pub async fn issue_token(
     user_id: UserId,
     scope: Scope,
 ) -> anyhow::Result<IssuedToken> {
-    let issued = issue(pool, user_id, scope).await?;
+    let issued = issue(pool, user_id, scope, None).await?;
     tracing::info!(%user_id, token_id = %issued.token_id, "credential issued from host");
     Ok(issued)
 }
@@ -109,12 +110,17 @@ pub(crate) async fn issue_for_user(
     scope: Scope,
 ) -> Result<IssuedToken, Error> {
     principal.require_admin()?;
-    let issued = issue(pool, user_id, scope).await?;
+    let issued = issue(pool, user_id, scope, Some(principal.user_id)).await?;
     tracing::info!(actor_id = %principal.user_id, %user_id, token_id = %issued.token_id, "credential issued");
     Ok(issued)
 }
 
-async fn issue(pool: &PgPool, user_id: UserId, scope: Scope) -> Result<IssuedToken, Error> {
+async fn issue(
+    pool: &PgPool,
+    user_id: UserId,
+    scope: Scope,
+    actor: Option<UserId>,
+) -> Result<IssuedToken, Error> {
     let mut transaction = pool.begin().await?;
     let (workspace_id, role, active): (CmsId, Role, bool) =
         sqlx::query_as("SELECT workspace_id, role, active FROM users WHERE id = $1 FOR UPDATE")
@@ -133,12 +139,20 @@ async fn issue(pool: &PgPool, user_id: UserId, scope: Scope) -> Result<IssuedTok
         ));
     }
     let issued = insert_token(&mut transaction, workspace_id, user_id, scope).await?;
+    crate::lifecycle::audit(
+        &mut transaction,
+        workspace_id,
+        actor,
+        "credential_issued",
+        issued.token_id.into(),
+    )
+    .await?;
     transaction.commit().await?;
     Ok(issued)
 }
 
 pub async fn revoke_token(pool: &PgPool, token_id: TokenId) -> anyhow::Result<bool> {
-    let revoked = revoke(pool, token_id).await?;
+    let revoked = revoke(pool, token_id, None).await?;
     if revoked {
         tracing::info!(%token_id, "credential revoked from host");
     }
@@ -151,21 +165,33 @@ pub(crate) async fn revoke_as_admin(
     token_id: TokenId,
 ) -> Result<(), Error> {
     principal.require_admin()?;
-    if !revoke(pool, token_id).await? {
+    if !revoke(pool, token_id, Some(principal.user_id)).await? {
         return Err(Error::TokenNotFound);
     }
     tracing::info!(actor_id = %principal.user_id, %token_id, "credential revoked");
     Ok(())
 }
 
-async fn revoke(pool: &PgPool, token_id: TokenId) -> Result<bool, Error> {
-    let outcome = sqlx::query(
-        "UPDATE api_tokens SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL",
+async fn revoke(pool: &PgPool, token_id: TokenId, actor: Option<UserId>) -> Result<bool, Error> {
+    let mut transaction = pool.begin().await?;
+    let workspace: Option<CmsId> = sqlx::query_scalar(
+        "UPDATE api_tokens SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL RETURNING workspace_id",
     )
     .bind(token_id)
-    .execute(pool)
+    .fetch_optional(&mut *transaction)
     .await?;
-    Ok(outcome.rows_affected() == 1)
+    if let Some(workspace) = workspace {
+        crate::lifecycle::audit(
+            &mut transaction,
+            workspace,
+            actor,
+            "credential_revoked",
+            token_id.into(),
+        )
+        .await?;
+    }
+    transaction.commit().await?;
+    Ok(workspace.is_some())
 }
 
 async fn insert_token(
@@ -220,7 +246,7 @@ pub(crate) async fn authenticate(pool: &PgPool, header: Option<&str>) -> Result<
     }
 
     sqlx::query_as(
-        "SELECT t.workspace_id, u.id AS user_id,
+        "SELECT t.workspace_id, u.id AS user_id, t.id AS token_id,
                 (t.can_write AND u.edit_items) AS can_write,
                 (t.can_manage_types AND u.manage_content_types) AS can_manage_types,
                 (t.can_administer AND u.role = 'admin') AS can_administer

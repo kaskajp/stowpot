@@ -20,6 +20,8 @@ pub(crate) enum Error {
     TypeNotFound,
     #[error("asset not found")]
     AssetNotFound,
+    #[error("requested byte range cannot be served")]
+    RangeNotSatisfiable(u64),
     #[error("token not found")]
     TokenNotFound,
     #[error("{0}")]
@@ -34,6 +36,10 @@ pub(crate) enum Error {
     UploadBusy,
     #[error("storage location is unavailable")]
     StorageUnavailable,
+    #[error("storage location has insufficient space")]
+    StorageFull,
+    #[error("OAuth signing keys are unavailable")]
+    IdentityProviderUnavailable,
     #[error("stored bytes disagree with the committed upload offset")]
     StorageInconsistent,
     #[error("storage operation failed")]
@@ -72,11 +78,14 @@ impl Error {
             | Self::AssetNotFound
             | Self::TokenNotFound => "not_found",
             Self::Conflict(_) => "conflict",
+            Self::RangeNotSatisfiable(_) => "range_not_satisfiable",
             Self::UploadOffset(_) => "upload_offset",
             Self::UploadBody => "invalid_upload_body",
             Self::UploadTimeout => "upload_timeout",
             Self::UploadBusy => "upload_busy",
             Self::StorageUnavailable => "storage_unavailable",
+            Self::StorageFull => "storage_full",
+            Self::IdentityProviderUnavailable => "identity_provider_unavailable",
             Self::StorageInconsistent | Self::Storage(_) => "storage_error",
             Self::Database(_) | Self::Serialization(_) | Self::Entropy => "internal_error",
         }

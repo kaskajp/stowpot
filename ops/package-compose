@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+die() {
+    printf '%s\n' "$*" >&2
+    exit 1
+}
+
+pinned_image() {
+    local reference=$1
+    local name='[a-z0-9][a-z0-9._:/-]*'
+    local tag='[A-Za-z0-9_][A-Za-z0-9_.-]*'
+    [[ $reference =~ ^${name}@sha256:[a-f0-9]{64}$ ]] ||
+        [[ $reference =~ ^${name}:${tag}$ && ${reference##*:} != latest && ${reference##*:} != local ]]
+}
+
+[[ $# == 3 ]] || die 'Usage: ops/package-compose DIRECTORY RUNTIME_IMAGE SCANNER_IMAGE'
+out=$1
+runtime=$2
+scanner=$3
+pinned_image "$runtime" || die 'Use an explicit runtime release tag or SHA-256 digest.'
+pinned_image "$scanner" || die 'Use an explicit scanner release tag or SHA-256 digest.'
+[[ $runtime != "$scanner" ]] || die 'The runtime and scanner images must differ.'
+
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+parent=$(cd -- "$(dirname -- "$out")" && pwd)
+out="$parent/$(basename -- "$out")"
+[[ ! -e $out && ! -L $out ]] || die 'The bundle destination must be new.'
+stage=$(mktemp -d "${TMPDIR:-/tmp}/stowpot-bundle.XXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+
+cd -- "$root"
+cp -- compose.yaml LICENSE "$stage/"
+cp -- .env.example "$stage/.env.example"
+printf '\nSTOWPOT_IMAGE=%s\nSTOWPOT_SCANNER_IMAGE=%s\n' "$runtime" "$scanner" >> "$stage/.env.example"
+cp -- ops/release-quickstart.md "$stage/README.md"
+mkdir -- "$stage/ops" "$stage/docs"
+cp -- ops/compose.https.yaml ops/compose.encrypted.yaml ops/Caddyfile ops/workspace-backup "$stage/ops/"
+cp -- docs/deployment.md docs/mcp-tools.md docs/openapi.yaml "$stage/docs/"
+
+COPYFILE_DISABLE=1 tar -czf "$stage/stowpot-source.tar.gz" \
+    .dockerignore .env.example Cargo.lock Cargo.toml Dockerfile LICENSE README.md \
+    compose.yaml docs migrations ops src tests
+mv -- "$stage" "$out"
+printf 'Compose bundle created at %s\n' "$out"

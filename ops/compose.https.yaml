@@ -1,0 +1,23 @@
+services:
+  stowpot:
+    ports: !reset []
+    environment:
+      STOWPOT_PUBLIC_URL: ${STOWPOT_PUBLIC_URL:-https://${STOWPOT_DOMAIN:?Set the public DNS hostname}}
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      STOWPOT_DOMAIN: ${STOWPOT_DOMAIN:?Set the public DNS hostname}
+    depends_on:
+      stowpot:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./ops/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+
+volumes:
+  caddy_data:

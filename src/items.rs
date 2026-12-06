@@ -10,6 +10,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{FromRow, PgPool, Postgres, QueryBuilder, Transaction, types::Json};
+use std::time::Instant;
 use uuid::Uuid;
 
 const MAX_CONTENT_BYTES: usize = 32 * 1024;
@@ -59,6 +60,8 @@ pub(crate) struct ListInput {
     pub(crate) cursor: Option<ItemId>,
     pub(crate) limit: Option<u16>,
     pub(crate) q: Option<String>,
+    #[serde(default)]
+    pub(crate) archived: bool,
     pub(crate) content_type_id: Option<crate::ids::ContentTypeId>,
 }
 
@@ -68,6 +71,8 @@ pub(crate) struct Item {
     revision: i32,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    archived_at: Option<DateTime<Utc>>,
     title: String,
     #[sqlx(json)]
     content: Content,
@@ -82,6 +87,8 @@ pub(crate) struct ItemSummary {
     revision: i32,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    archived_at: Option<DateTime<Utc>>,
     title: String,
     tags: Vec<String>,
     #[sqlx(json(nullable))]
@@ -123,11 +130,11 @@ pub(crate) async fn create(
     let id = ItemId::generate();
     let mut transaction = pool.begin().await?;
 
-    let created_at = sqlx::query_scalar(
+    let timestamps = sqlx::query_as(
         "INSERT INTO items (workspace_id, id, current_revision, creation_key)
          VALUES ($1, $2, $3, $4)
          ON CONFLICT (workspace_id, creation_key) DO NOTHING
-         RETURNING created_at",
+         RETURNING created_at, archived_at",
     )
     .bind(principal.workspace_id)
     .bind(id)
@@ -136,10 +143,10 @@ pub(crate) async fn create(
     .fetch_optional(&mut *transaction)
     .await?;
 
-    let Some(created_at) = created_at else {
+    let Some(timestamps) = timestamps else {
         let item: Item = sqlx::query_as(
             "SELECT i.id, r.revision, i.created_at, r.created_at AS updated_at,
-                    r.title, r.content, r.tags,
+                    r.title, r.content, r.tags, i.archived_at,
                     CASE WHEN r.content_type_id IS NOT NULL THEN
                       jsonb_build_object('id', r.content_type_id, 'version', r.content_type_version)
                     END AS content_type
@@ -170,7 +177,7 @@ pub(crate) async fn create(
         principal.workspace_id,
         id,
         INITIAL_REVISION,
-        created_at,
+        timestamps,
         input,
         content_type,
     )
@@ -190,7 +197,7 @@ pub(crate) async fn get(
     }
     sqlx::query_as(
         "SELECT i.id, r.revision, i.created_at, r.created_at AS updated_at,
-                r.title, r.content, r.tags,
+                r.title, r.content, r.tags, i.archived_at,
                 CASE WHEN r.content_type_id IS NOT NULL THEN
                   jsonb_build_object('id', r.content_type_id, 'version', r.content_type_version)
                 END AS content_type
@@ -223,37 +230,59 @@ pub(crate) async fn list(
         ));
     }
 
-    let mut query = QueryBuilder::<Postgres>::new(
-        "SELECT i.id, r.revision, i.created_at, r.created_at AS updated_at, r.title, r.tags,
-                CASE WHEN r.content_type_id IS NOT NULL THEN
-                  jsonb_build_object('id', r.content_type_id, 'version', r.content_type_version)
-                END AS content_type
-         FROM items i
-         JOIN item_revisions r ON (r.workspace_id, r.item_id, r.revision) =
-                                  (i.workspace_id, i.id, i.current_revision)
-         WHERE i.workspace_id = ",
-    );
-    query
-        .push_bind(principal.workspace_id)
-        .push(" AND i.id < ")
-        .push_bind(input.cursor.unwrap_or(Uuid::max().into()));
-    if let Some(search) = search {
+    let before = input.cursor.unwrap_or(Uuid::max().into());
+    let fetch_limit = i64::from(limit) + 1;
+    let mut items = if let Some(search) = search {
+        let acquire_started = Instant::now();
+        let mut connection = pool.acquire().await?;
+        let pool_wait_ms = acquire_started.elapsed().as_secs_f64() * 1_000.0;
+        let query_started = Instant::now();
+        let result = sqlx::query_as::<_, ItemSummary>(include_str!("item_search.sql"))
+            // PostgreSQL uses term frequency to choose between GIN and an ordered scan.
+            .persistent(false)
+            .bind(principal.workspace_id)
+            .bind(before)
+            .bind(search)
+            .bind(input.content_type_id)
+            .bind(fetch_limit)
+            .bind(input.archived)
+            .fetch_all(&mut *connection)
+            .await;
+        tracing::debug!(
+            pool_wait_ms,
+            query_ms = query_started.elapsed().as_secs_f64() * 1_000.0,
+            "item search database timing"
+        );
+        result?
+    } else {
+        let mut query = QueryBuilder::<Postgres>::new(
+            "SELECT i.id, r.revision, i.created_at, r.created_at AS updated_at, r.title, r.tags, i.archived_at,
+                    CASE WHEN r.content_type_id IS NOT NULL THEN
+                      jsonb_build_object('id', r.content_type_id, 'version', r.content_type_version)
+                    END AS content_type
+             FROM items i
+             JOIN item_revisions r ON (r.workspace_id, r.item_id, r.revision) =
+                                      (i.workspace_id, i.id, i.current_revision)
+             WHERE i.workspace_id = ",
+        );
         query
-            .push(" AND r.search_document @@ websearch_to_tsquery('simple', ")
-            .push_bind(search)
-            .push(")");
-    }
-    if let Some(content_type_id) = input.content_type_id {
+            .push_bind(principal.workspace_id)
+            .push(" AND i.id < ")
+            .push_bind(before)
+            .push(" AND (i.archived_at IS NOT NULL) = ")
+            .push_bind(input.archived);
+        if let Some(content_type_id) = input.content_type_id {
+            query
+                .push(" AND r.content_type_id = ")
+                .push_bind(content_type_id);
+        }
         query
-            .push(" AND r.content_type_id = ")
-            .push_bind(content_type_id);
-    }
-    let mut items = query
-        .push(" ORDER BY i.id DESC LIMIT ")
-        .push_bind(i64::from(limit) + 1)
-        .build_query_as::<ItemSummary>()
-        .fetch_all(pool)
-        .await?;
+            .push(" ORDER BY i.id DESC LIMIT ")
+            .push_bind(fetch_limit)
+            .build_query_as::<ItemSummary>()
+            .fetch_all(pool)
+            .await?
+    };
 
     let has_more = items.len() > usize::from(limit);
     items.truncate(usize::from(limit));
@@ -279,10 +308,10 @@ pub(crate) async fn revise(
         .filter(|_| expected_revision >= INITIAL_REVISION)
         .ok_or(Error::Invalid("expected_revision is out of range"))?;
     let mut transaction = pool.begin().await?;
-    let created_at = sqlx::query_scalar(
+    let timestamps = sqlx::query_as(
         "UPDATE items SET current_revision = $4
          WHERE workspace_id = $1 AND id = $2 AND current_revision = $3
-         RETURNING created_at",
+         RETURNING created_at, archived_at",
     )
     .bind(principal.workspace_id)
     .bind(id)
@@ -291,7 +320,7 @@ pub(crate) async fn revise(
     .fetch_optional(&mut *transaction)
     .await?;
 
-    let Some(created_at) = created_at else {
+    let Some(timestamps) = timestamps else {
         let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM items WHERE workspace_id = $1 AND id = $2)",
         )
@@ -328,7 +357,7 @@ pub(crate) async fn revise(
         principal.workspace_id,
         id,
         revision,
-        created_at,
+        timestamps,
         input,
         content_type,
     )
@@ -337,12 +366,18 @@ pub(crate) async fn revise(
     Ok(item)
 }
 
+#[derive(FromRow)]
+struct ItemTimestamps {
+    created_at: DateTime<Utc>,
+    archived_at: Option<DateTime<Utc>>,
+}
+
 async fn insert_revision(
     transaction: &mut Transaction<'_, Postgres>,
     workspace_id: CmsId,
     id: ItemId,
     revision: i32,
-    created_at: DateTime<Utc>,
+    timestamps: ItemTimestamps,
     input: ItemInput,
     content_type: Option<TypeVersion>,
 ) -> Result<Item, Error> {
@@ -378,8 +413,9 @@ async fn insert_revision(
     Ok(Item {
         id,
         revision,
-        created_at,
+        created_at: timestamps.created_at,
         updated_at,
+        archived_at: timestamps.archived_at,
         title: input.title,
         content: input.content,
         content_type,

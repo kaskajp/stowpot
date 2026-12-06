@@ -9,13 +9,17 @@ default-run = "stowpot"
 [dependencies]
 anyhow = "1"
 axum = "0.8"
+base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.5", features = ["derive", "env"] }
 futures-util = "0.3"
 getrandom = "0.4"
 hex = "0.4"
+imagesize = { version = "0.15", default-features = false, features = ["jpeg", "png", "webp"] }
+percent-encoding = "2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rmcp = { version = "3.12.1", features = ["transport-streamable-http-server"] }
+roxmltree = "0.21"
 schemars = { version = "1", features = ["chrono04", "uuid1"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -23,7 +27,12 @@ sha2 = "0.10"
 sqlx = { version = "0.9.1", default-features = false, features = ["chrono", "json", "macros", "migrate", "postgres", "runtime-tokio", "tls-rustls-ring-native-roots", "uuid"] }
 thiserror = "2"
 tempfile = "3"
-tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["io"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 uuid = { version = "1", features = ["serde", "v4", "v7"] }
+zip = { version = "8", default-features = false, features = ["deflate"] }
+walkdir = "2.5"
+fs4 = "1.1.1"
+jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto"] }

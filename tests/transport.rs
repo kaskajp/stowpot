@@ -3289,13 +3289,18 @@ async fn scoped_video_grants_expire_and_do_not_revive_after_trash_restore() -> a
     let suffix = text.lines().find(|line| !line.starts_with('#')).unwrap();
     let base = href.strip_suffix("master.m3u8").unwrap();
     let playlist = format!("{base}{suffix}");
+    let init = playlist.replace("index.m3u8", "init.mp4");
     let fragment = playlist.replace("index.m3u8", "seg-00000.m4s");
-    assert_eq!(granted(&playlist).send().await?.status(), StatusCode::OK);
+    for path in [&playlist, &init] {
+        let response = granted(path).send().await?.error_for_status()?;
+        assert_eq!(response.headers()["cache-control"], "no-store");
+    }
     let response = granted(&fragment)
         .header("Range", "bytes=0-15")
         .send()
         .await?;
     assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(response.headers()["cache-control"], "no-store");
     assert_eq!(response.bytes().await?.len(), 16);
     assert_eq!(
         granted(&href.replace("/video/master.m3u8", "/content"))
@@ -3359,6 +3364,95 @@ async fn scoped_video_grants_expire_and_do_not_revive_after_trash_restore() -> a
         .error_for_status()?;
     assert_eq!(
         granted(href).send().await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database and FFmpeg"]
+async fn playback_grant_stops_when_a_replacement_becomes_current() -> anyhow::Result<()> {
+    let url = isolated_database().await?;
+    let server = TestServer::with_grants(connect_database(Some(url.as_str())).await?, true).await?;
+    let admin = server.bootstrap().await?;
+    let source = video_fixture(&server, "320x240", "0.25", false).await?;
+    let bytes = tokio::fs::read(source).await?;
+    let asset = server.quarantine(&admin.token, &bytes).await?;
+    let original_id = asset["id"].as_str().unwrap();
+    let TestClamd { scanner, received } = clamd(b"stream: OK\0").await?;
+    assert!(scanner.scan_one(&server.pool, &server.storage).await?);
+    assert_eq!(received.await??, bytes);
+    let worker = video_worker()?;
+    assert!(worker.run_one(&server.pool, &server.storage).await?);
+
+    let issue_grant = |id: &str| {
+        server
+            .request(
+                Method::POST,
+                &format!("/v1/assets/{id}/media-grants"),
+                &admin.token,
+            )
+            .json(&json!({"kind":"video"}))
+            .send()
+    };
+    let first: Value = issue_grant(original_id)
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let play = |grant: &Value| {
+        let href = grant["href"].as_str().unwrap();
+        server.client.get(format!("{}{href}", server.url))
+    };
+    assert_eq!(play(&first).send().await?.status(), StatusCode::OK);
+
+    let replacement: Value = server
+        .request(
+            Method::POST,
+            &format!("/v1/assets/{original_id}/revisions"),
+            &admin.token,
+        )
+        .header("Idempotency-Key", "replace-granted-video")
+        .json(&json!({"filename":"replacement.mp4","size_bytes":bytes.len()}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let replacement_id = replacement["id"].as_str().unwrap();
+    assert_ne!(replacement_id, original_id);
+    server
+        .chunk(
+            &admin.token,
+            &format!("/v1/assets/{replacement_id}"),
+            0,
+            bytes.clone(),
+        )
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(play(&first).send().await?.status(), StatusCode::OK);
+
+    let TestClamd { scanner, received } = clamd(b"stream: OK\0").await?;
+    assert!(scanner.scan_one(&server.pool, &server.storage).await?);
+    assert_eq!(received.await??, bytes);
+    let expired_grant = play(&first).send().await?;
+    assert_eq!(expired_grant.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(expired_grant.headers()["cache-control"], "no-store");
+    assert_eq!(
+        issue_grant(original_id).await?.status(),
+        StatusCode::CONFLICT
+    );
+
+    assert!(worker.run_one(&server.pool, &server.storage).await?);
+    let second: Value = issue_grant(replacement_id)
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(play(&second).send().await?.status(), StatusCode::OK);
+    assert_eq!(
+        play(&first).send().await?.status(),
         StatusCode::UNAUTHORIZED
     );
     Ok(())

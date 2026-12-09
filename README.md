@@ -140,6 +140,8 @@ For a native worker, run `cargo run --locked -- thumbnail`. Add `--once` to proc
 
 Use authenticated `GET /v1/assets/{id}/thumbnail` or MCP `get_asset_thumbnail` for progress, dimensions, and the preview URL once ready. The image is available through authenticated `GET /v1/assets/{id}/thumbnail/content` or the MCP `read_asset_thumbnail` image result.
 
+In ChatGPT, `read_asset_thumbnail` displays a private preview. Choose **Describe in chat** to attach the JPEG to a follow-up message for visual inspection.
+
 ## Extract searchable file metadata and text
 
 A successful scan queues extraction. Run the worker with the same database and storage settings as the API. Compose includes ExifTool and Poppler. For a native run, install `exiftool` and Poppler's `pdftotext` and put them on PATH or set `STOWPOT_EXIFTOOL` and `STOWPOT_PDFTOTEXT` to their executable paths.

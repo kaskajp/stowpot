@@ -23,13 +23,25 @@ use rmcp::{
         router::tool::ToolRouter,
         wrapper::{Json, Parameters},
     },
-    model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig},
+    model::{
+        CallToolResult, ContentBlock, ErrorData, Implementation, ListResourcesResult, MetaObject,
+        PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse,
+        ReadResourceResult, Resource, ResourceContents, ServerCapabilities, ServerConfig,
+    },
     service::{RequestContext, RoleServer},
     tool, tool_handler, tool_router,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
+use serde_json::json;
 use sqlx::PgPool;
+
+const THUMBNAIL_APP: &str = "ui://stowpot/thumbnail-v3.html";
+const APP_HTML: &str = "text/html;profile=mcp-app";
+
+fn metadata(key: &str, value: serde_json::Value) -> MetaObject {
+    MetaObject([(key.to_owned(), value)].into_iter().collect())
+}
 
 #[derive(Clone)]
 pub(crate) struct CmsTools {
@@ -494,7 +506,8 @@ impl CmsTools {
 
     #[tool(
         description = "Return the authorized asset thumbnail as a JPEG image.",
-        annotations(read_only_hint = true, open_world_hint = false)
+        annotations(read_only_hint = true, open_world_hint = false),
+        meta = metadata("ui", json!({"resourceUri": THUMBNAIL_APP}))
     )]
     async fn read_asset_thumbnail(
         &self,
@@ -509,10 +522,11 @@ impl CmsTools {
         )
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![ContentBlock::image(
-            STANDARD.encode(jpeg),
-            "image/jpeg",
-        )]))
+        let encoded = STANDARD.encode(jpeg);
+        Ok(
+            CallToolResult::success(vec![ContentBlock::image(encoded.clone(), "image/jpeg")])
+                .with_meta(Some(metadata("thumbnail", json!(encoded)))),
+        )
     }
 
     #[tool(
@@ -707,8 +721,42 @@ impl CmsTools {
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for CmsTools {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new("stowpot", env!("CARGO_PKG_VERSION")))
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_resources()
+                .build(),
+        )
+        .with_server_info(Implementation::new("stowpot", env!("CARGO_PKG_VERSION")))
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, ErrorData> {
+        Ok(ListResourcesResult::with_all_items(vec![
+            Resource::new(THUMBNAIL_APP, "Stowpot thumbnail").with_mime_type(APP_HTML),
+        ]))
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, ErrorData> {
+        if request.uri != THUMBNAIL_APP {
+            return Err(ErrorData::resource_not_found("resource not found", None));
+        }
+        Ok(ReadResourceResult::new(vec![
+            ResourceContents::text(include_str!("thumbnail-app.html"), THUMBNAIL_APP)
+                .with_mime_type(APP_HTML)
+                .with_meta(metadata(
+                    "ui",
+                    json!({"csp": {"connectDomains": [], "resourceDomains": []}}),
+                )),
+        ])
+        .into())
     }
 }
 

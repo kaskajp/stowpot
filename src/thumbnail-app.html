@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Stowpot thumbnail</title>
+<style>
+  :root { color-scheme: light dark; font: 14px system-ui, sans-serif; }
+  body { margin: 0; padding: 12px; }
+  img { display: block; max-width: 100%; max-height: 360px; object-fit: contain; }
+  img[hidden] { display: none; }
+  button { font: inherit; margin-top: 12px; }
+</style>
+</head>
+<body>
+<img id="thumbnail" alt="Stowpot thumbnail" hidden>
+<button id="review" type="button" disabled>Describe in chat</button>
+<p id="status" role="status">Waiting for the thumbnail.</p>
+<script>
+const thumbnail = document.querySelector("#thumbnail");
+const review = document.querySelector("#review");
+const status = document.querySelector("#status");
+let jpeg;
+let sequence = 0;
+const pending = new Map();
+
+function notify(method, params) {
+  window.parent.postMessage({ jsonrpc: "2.0", method, params }, "*");
+}
+
+function request(method, params) {
+  return new Promise((resolve, reject) => {
+    const id = ++sequence;
+    const timeout = setTimeout(() => {
+      pending.delete(id);
+      reject(new Error("Preview host did not respond"));
+    }, 10000);
+    pending.set(id, response => {
+      clearTimeout(timeout);
+      if (response.error) reject(new Error(response.error.message));
+      else resolve(response.result);
+    });
+    window.parent.postMessage({ jsonrpc: "2.0", id, method, params }, "*");
+  });
+}
+
+function render(result) {
+  const image = result?.content?.find(block => block.type === "image" && block.mimeType === "image/jpeg");
+  const encoded = image?.data ?? result?._meta?.thumbnail;
+  if (typeof encoded !== "string" || !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)) {
+    jpeg = undefined;
+    thumbnail.removeAttribute("src");
+    thumbnail.hidden = true;
+    review.disabled = true;
+    status.textContent = "The thumbnail is unavailable.";
+    return;
+  }
+  jpeg = encoded;
+  thumbnail.src = "data:image/jpeg;base64," + jpeg;
+  thumbnail.hidden = false;
+  review.disabled = false;
+  status.textContent = "";
+}
+
+window.addEventListener("message", event => {
+  if (event.source !== window.parent || event.data?.jsonrpc !== "2.0") return;
+  const message = event.data;
+  if (pending.has(message.id)) {
+    const handle = pending.get(message.id);
+    pending.delete(message.id);
+    handle(message);
+  } else if (message.method === "ui/notifications/tool-result") {
+    render(message.params);
+  }
+});
+
+review.addEventListener("click", async () => {
+  review.disabled = true;
+  status.textContent = "Sharing thumbnail…";
+  try {
+    const result = await request("ui/message", {
+      role: "user",
+      content: [
+        { type: "text", text: "Describe the attached image based on what you can see in it." },
+        { type: "image", mimeType: "image/jpeg", data: jpeg },
+      ],
+    });
+    if (result?.isError) throw new Error("Host declined the message");
+    status.textContent = "Message sent.";
+  } catch {
+    status.textContent = "This client couldn't share the thumbnail with the model.";
+  } finally {
+    review.disabled = !jpeg;
+  }
+});
+
+request("ui/initialize", {
+  protocolVersion: "2026-01-26",
+  appInfo: { name: "Stowpot thumbnail", version: "1.0.0" },
+  appCapabilities: {},
+}).then(() => {
+  notify("ui/notifications/initialized", {});
+  const resize = new ResizeObserver(() => notify("ui/notifications/size-changed", {
+    height: document.body.scrollHeight,
+  }));
+  resize.observe(document.body);
+}).catch(() => {
+  status.textContent = "Couldn't initialize the thumbnail preview.";
+});
+</script>
+</body>
+</html>

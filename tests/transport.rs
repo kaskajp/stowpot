@@ -1517,6 +1517,21 @@ async fn thumbnails_resize_without_upscaling_and_stay_private_across_transports(
     let admin = server.bootstrap().await?;
     let reader =
         credentials::issue_token(&server.pool, admin.user_id, credentials::Scope::Read).await?;
+    let tools = server.mcp(&reader.token, "tools/list", json!({})).await?;
+    let preview_tool = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "read_asset_thumbnail")
+        .unwrap();
+    let uri = preview_tool["_meta"]["ui"]["resourceUri"].as_str().unwrap();
+    let resource = server
+        .mcp(&reader.token, "resources/read", json!({"uri": uri}))
+        .await?;
+    assert_eq!(
+        resource["result"]["contents"][0]["mimeType"],
+        "text/html;profile=mcp-app"
+    );
     let worker = Thumbnailer::new(vips_executable(), std::time::Duration::from_secs(10))?;
     for (width, height, output_width, output_height) in [(1024, 512, 512, 256), (24, 48, 24, 48)] {
         let png = tokio::fs::read(image_fixture(&server, width, height, "png").await?).await?;
@@ -1592,6 +1607,7 @@ async fn thumbnails_resize_without_upscaling_and_stay_private_across_transports(
         let image = &mcp_image["result"]["content"][0];
         assert_eq!(image["type"], "image");
         assert_eq!(image["mimeType"], "image/jpeg");
+        assert_eq!(mcp_image["result"]["_meta"]["thumbnail"], image["data"]);
         assert_eq!(
             STANDARD.decode(image["data"].as_str().unwrap())?,
             binary.as_ref()

@@ -18,7 +18,7 @@ use crate::{
     oauth::{self, OAuth},
     pagination::{Page, PageQuery},
     public_assets::{self, PublicLink},
-    storage::{Locations, Storage},
+    storage::{Locations, Storage, UploadClass},
     thumbnails::{self, Thumbnail},
     users::{self, NewUser, User, UserAccess},
     video::{self, Video},
@@ -833,9 +833,22 @@ async fn upload_chunk(
                 })
         })
         .transpose()?;
+    let class = match headers
+        .get("stowpot-upload-class")
+        .map(|value| value.as_bytes())
+    {
+        Some(b"bulk") => UploadClass::Bulk,
+        None | Some(b"interactive") => UploadClass::Interactive,
+        Some(_) => {
+            return Err(Error::Invalid(
+                "Stowpot-Upload-Class must be bulk or interactive",
+            ));
+        }
+    };
     let chunk = UploadChunk {
         offset,
         sha256,
+        class,
         body: request.into_body(),
     };
     let asset = assets::upload(&pool, &storage, principal, id, chunk).await?;

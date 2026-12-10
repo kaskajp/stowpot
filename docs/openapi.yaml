@@ -310,6 +310,10 @@ paths:
           name: Upload-SHA256
           description: Optional hexadecimal digest of this chunk.
           schema: { type: string, pattern: '^[0-9a-fA-F]{64}$' }
+        - in: header
+          name: Stowpot-Upload-Class
+          description: The folder importer uses bulk. The server reserves upload capacity for interactive requests.
+          schema: { type: string, enum: [interactive, bulk], default: interactive }
       requestBody:
         required: true
         content:
@@ -1425,6 +1429,15 @@ components:
           type: object
           description: Namespaced EXIF, IPTC, and XMP values. Empty for documents.
           additionalProperties: true
+        normalized_metadata:
+          type: object
+          description: Common fields derived from the namespaced values. Included when at least one field is available.
+          additionalProperties: false
+          properties:
+            author: { type: string }
+            capture_date: { type: string, format: date }
+            camera_make: { type: string }
+            camera_model: { type: string }
         text:
           type: string
           description: Present when requested and extraction is ready. Capped at 256 KiB.

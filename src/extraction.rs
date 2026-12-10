@@ -8,6 +8,7 @@ use crate::{
     storage::Storage,
 };
 use anyhow::ensure;
+use chrono::NaiveDate;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -393,6 +394,9 @@ pub(crate) struct Extraction {
     failure: Option<Failure>,
     #[sqlx(json)]
     metadata: Map<String, Value>,
+    #[sqlx(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    normalized_metadata: Option<NormalizedMetadata>,
     #[serde(skip_serializing_if = "Option::is_none")]
     text: Option<String>,
     truncated: bool,
@@ -401,13 +405,87 @@ pub(crate) struct Extraction {
     ocr: Option<Ocr>,
 }
 
+#[derive(JsonSchema, Serialize)]
+struct NormalizedMetadata {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    author: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    capture_date: Option<NaiveDate>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    camera_make: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    camera_model: Option<String>,
+}
+
+impl NormalizedMetadata {
+    fn from_raw(metadata: &Map<String, Value>) -> Option<Self> {
+        let author = first_metadata_text(
+            metadata,
+            &["XMP:XMP-dc:Creator", "IPTC:By-line", "EXIF:IFD0:Artist"],
+        );
+        let capture_date = [
+            "EXIF:ExifIFD:DateTimeOriginal",
+            "XMP:XMP-exif:DateTimeOriginal",
+            "XMP:XMP-photoshop:DateCreated",
+            "IPTC:DateCreated",
+        ]
+        .iter()
+        .filter_map(|key| metadata.get(*key).and_then(metadata_text))
+        .find_map(normalize_capture_date);
+        let camera_make = first_metadata_text(metadata, &["EXIF:IFD0:Make", "XMP:XMP-tiff:Make"]);
+        let camera_model =
+            first_metadata_text(metadata, &["EXIF:IFD0:Model", "XMP:XMP-tiff:Model"]);
+        if author.is_none()
+            && capture_date.is_none()
+            && camera_make.is_none()
+            && camera_model.is_none()
+        {
+            return None;
+        }
+        Some(Self {
+            author: author.map(str::to_owned),
+            capture_date,
+            camera_make: camera_make.map(str::to_owned),
+            camera_model: camera_model.map(str::to_owned),
+        })
+    }
+}
+
+fn first_metadata_text<'a>(metadata: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|key| metadata.get(*key).and_then(metadata_text))
+}
+
+fn metadata_text(value: &Value) -> Option<&str> {
+    fn nonblank(value: &Value) -> Option<&str> {
+        value
+            .as_str()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+    }
+    match value {
+        Value::Array(values) => values.iter().find_map(nonblank),
+        _ => nonblank(value),
+    }
+}
+
+fn normalize_capture_date(text: &str) -> Option<NaiveDate> {
+    let date = text.get(..10)?;
+    if !matches!(text.as_bytes().get(10), None | Some(b' ' | b'T')) {
+        return None;
+    }
+    NaiveDate::parse_from_str(date, "%Y:%m:%d")
+        .or_else(|_| NaiveDate::parse_from_str(date, "%Y-%m-%d"))
+        .ok()
+}
+
 pub(crate) async fn get(
     pool: &PgPool,
     principal: Principal,
     asset: AssetId,
     include_text: bool,
 ) -> Result<Extraction, Error> {
-    let extraction = sqlx::query_as(
+    let extraction: Option<Extraction> = sqlx::query_as(
         "SELECT e.asset_id, e.status, e.format, e.failure, e.metadata, e.truncated,
                 CASE WHEN $3 AND e.status = 'ready' THEN e.extracted_text END AS text,
                 CASE WHEN o.asset_id IS NOT NULL THEN jsonb_build_object(
@@ -424,7 +502,8 @@ pub(crate) async fn get(
     .bind(include_text)
     .fetch_optional(pool)
     .await?;
-    if let Some(extraction) = extraction {
+    if let Some(mut extraction) = extraction {
+        extraction.normalized_metadata = NormalizedMetadata::from_raw(&extraction.metadata);
         return Ok(extraction);
     }
     assets::get(pool, principal, asset).await?;

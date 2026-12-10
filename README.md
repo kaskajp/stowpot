@@ -110,6 +110,8 @@ cargo run --locked --bin stowpot-import -- ./photos --session ./photos-import
 
 The client creates one untyped item per regular file and preserves its relative path in `content.value.source_path`. Symlinks and special files are skipped. Discovery and uploads run together with four uploads by default. Use `--jobs` to set concurrency from one to eight, `--url` for another server, and `--storage-location` to choose a configured location.
 
+The importer identifies its upload requests as bulk and retries when the server reports `upload_busy`. Bulk requests can occupy up to six of the eight upload slots. The other two are reserved for interactive uploads.
+
 Put the session directory outside the source folder. After interruption, rerun with the same folder, session directory, URL, and storage location. Stowpot returns the committed offset and the client checks remaining chunks against its saved hashes before uploading. Keep unfinished source files in place with their original bytes and modification time. A new session imports new items.
 
 The client writes JSON Lines to stdout with per-file status and a final summary. `processing_files` are fully uploaded and awaiting scan clearance. Rerunning the same session refreshes their status without reuploading completed files. Failed entries produce a nonzero exit code.
@@ -158,6 +160,8 @@ cargo run --locked -- extract
 ```
 
 Add `--once` to process at most one job. The worker reads embedded EXIF, IPTC, and XMP tags from JPEG, PNG, and WebP where present. It extracts UTF-8 text from `.txt`, `.md`, and `.markdown` files, the text layer of PDFs, and the main document body of DOCX files.
+
+The REST and MCP extraction responses retain the namespaced tags in `metadata`. When available, `normalized_metadata` provides the author, capture date, camera make, and camera model. Author precedence is XMP Creator, IPTC By-line, then EXIF Artist. Capture date uses EXIF DateTimeOriginal, then XMP DateTimeOriginal or DateCreated, then IPTC DateCreated. Camera fields prefer EXIF over XMP TIFF.
 
 Asset extraction accepts up to 128 MiB per image, PDF, or DOCX, subject to the upload and scan limits. DOCX document XML is capped at 8 MiB uncompressed. Embedded metadata output is capped at 64 KiB. Text is capped at 256 KiB and reports `truncated` when it exceeds that limit. The worker timeout defaults to 60 seconds and can be set with `STOWPOT_EXTRACTION_TIMEOUT_SECONDS`.
 

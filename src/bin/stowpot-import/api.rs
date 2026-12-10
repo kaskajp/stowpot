@@ -1,10 +1,12 @@
 use crate::session::Uploaded;
 use anyhow::{Context, ensure};
-use reqwest::{Client, Method, RequestBuilder, Url};
+use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, Url};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
 use std::{net::Ipv4Addr, time::Duration};
 use stowpot::ids::{AssetId, ItemId};
+
+const UPLOAD_RETRY_DELAYS_MS: [u64; 7] = [125, 250, 500, 1000, 2000, 4000, 8000];
 
 pub(super) struct Api {
     base: Url,
@@ -154,8 +156,9 @@ impl Api {
             .header("Content-Type", "application/octet-stream")
             .header("Upload-Offset", asset.uploaded_bytes)
             .header("Upload-SHA256", hex::encode(sha256))
+            .header("Stowpot-Upload-Class", "bulk")
             .body(chunk);
-        let updated: Asset = Self::send(request, "upload chunk").await?;
+        let updated: Asset = Self::send_chunk(request).await?;
         ensure!(
             updated.id == asset.id
                 && updated.item_id == asset.item_id
@@ -178,11 +181,40 @@ impl Api {
         request: RequestBuilder,
         operation: &str,
     ) -> anyhow::Result<T> {
-        let response = request
+        let response = Self::response(request, operation).await?;
+        Self::decode(response, operation).await
+    }
+
+    async fn send_chunk(request: RequestBuilder) -> anyhow::Result<Asset> {
+        let mut delays = UPLOAD_RETRY_DELAYS_MS.into_iter();
+        loop {
+            let attempt = request
+                .try_clone()
+                .context("could not retry upload chunk")?;
+            let response = Self::response(attempt, "upload chunk").await?;
+            if response.status() != StatusCode::SERVICE_UNAVAILABLE {
+                return Self::decode(response, "upload chunk").await;
+            }
+            let error: serde_json::Value = response.json().await.unwrap_or_default();
+            let delay = delays
+                .next()
+                .filter(|_| error["error"]["code"] == "upload_busy");
+            let Some(delay) = delay else {
+                anyhow::bail!("upload chunk returned HTTP 503");
+            };
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
+    }
+
+    async fn response(request: RequestBuilder, operation: &str) -> anyhow::Result<Response> {
+        request
             .send()
             .await
             .map_err(reqwest::Error::without_url)
-            .with_context(|| operation.to_owned())?;
+            .with_context(|| operation.to_owned())
+    }
+
+    async fn decode<T: DeserializeOwned>(response: Response, operation: &str) -> anyhow::Result<T> {
         ensure!(
             response.status().is_success(),
             "{operation} returned HTTP {}",

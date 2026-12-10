@@ -2005,6 +2005,9 @@ async fn embedded_image_metadata_preserves_namespaces_and_reaches_search() -> an
         .args([
             "-overwrite_original",
             "-EXIF:Artist=Anthracite",
+            "-EXIF:DateTimeOriginal=2024:02:29 16:02:00",
+            "-EXIF:Make=Stowpot",
+            "-EXIF:Model=Test Camera",
             "-IPTC:Keywords=Tourmaline",
             "-XMP-dc:Description=Phosphorescence",
         ])
@@ -2031,6 +2034,20 @@ async fn embedded_image_metadata_preserves_namespaces_and_reaches_search() -> an
     assert_eq!(metadata["EXIF:IFD0:Artist"], "Anthracite");
     assert_eq!(metadata["IPTC:Keywords"], "Tourmaline");
     assert_eq!(metadata["XMP:XMP-dc:Description"], "Phosphorescence");
+    let normalized = json!({
+        "author": "Anthracite",
+        "capture_date": "2024-02-29",
+        "camera_make": "Stowpot",
+        "camera_model": "Test Camera",
+    });
+    assert_eq!(info["normalized_metadata"], normalized);
+    let extraction = server
+        .tool(&admin.token, "get_asset_extraction", json!({"id": id}))
+        .await?;
+    assert_eq!(
+        extraction["result"]["structuredContent"]["normalized_metadata"],
+        normalized
+    );
     assert!(metadata.keys().all(|key| key.starts_with("EXIF:")
         || key.starts_with("IPTC:")
         || key.starts_with("XMP:")));

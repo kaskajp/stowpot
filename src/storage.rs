@@ -10,11 +10,12 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const DEFAULT_LOCATION: &str = "default";
 const DEFAULT_MAX_FILE_BYTES: i64 = 64 * 1024 * 1024 * 1024;
 const MAX_ACTIVE_CHUNKS: usize = 8;
+const MAX_ACTIVE_BULK_CHUNKS: usize = 6;
 pub(crate) const MAX_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Clone)]
@@ -26,6 +27,50 @@ struct StorageConfig {
     locations: BTreeMap<String, PathBuf>,
     max_file_bytes: i64,
     slots: Arc<Semaphore>,
+    bulk_slots: Arc<Semaphore>,
+}
+
+pub(crate) enum UploadClass {
+    Interactive,
+    Bulk,
+}
+
+pub(crate) struct UploadPermit {
+    _slot: OwnedSemaphorePermit,
+    _bulk_slot: Option<OwnedSemaphorePermit>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bulk_uploads_leave_two_slots_for_interactive_uploads() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let storage = Storage::new(
+            BTreeMap::from([(DEFAULT_LOCATION.to_owned(), directory.path().into())]),
+            1,
+        )?;
+        let bulk = (0..6)
+            .map(|_| storage.permit(UploadClass::Bulk))
+            .collect::<Result<Vec<_>, _>>()?;
+        assert!(matches!(
+            storage.permit(UploadClass::Bulk),
+            Err(Error::UploadBusy)
+        ));
+
+        let first = storage.permit(UploadClass::Interactive)?;
+        let _second = storage.permit(UploadClass::Interactive)?;
+        assert!(matches!(
+            storage.permit(UploadClass::Interactive),
+            Err(Error::UploadBusy)
+        ));
+        drop(first);
+        assert!(storage.permit(UploadClass::Interactive).is_ok());
+        drop(bulk);
+        assert!(storage.permit(UploadClass::Bulk).is_ok());
+        Ok(())
+    }
 }
 
 #[derive(JsonSchema, Serialize)]
@@ -95,6 +140,7 @@ impl Storage {
                 locations,
                 max_file_bytes,
                 slots: Arc::new(Semaphore::new(MAX_ACTIVE_CHUNKS)),
+                bulk_slots: Arc::new(Semaphore::new(MAX_ACTIVE_BULK_CHUNKS)),
             }),
         })
     }
@@ -143,12 +189,27 @@ impl Storage {
             .map(|(name, path)| (name.as_str(), path.as_path()))
     }
 
-    pub(crate) fn permit(&self) -> Result<tokio::sync::OwnedSemaphorePermit, Error> {
-        self.inner
+    pub(crate) fn permit(&self, class: UploadClass) -> Result<UploadPermit, Error> {
+        let bulk_slot = match class {
+            UploadClass::Interactive => None,
+            UploadClass::Bulk => Some(
+                self.inner
+                    .bulk_slots
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(|_| Error::UploadBusy)?,
+            ),
+        };
+        let slot = self
+            .inner
             .slots
             .clone()
             .try_acquire_owned()
-            .map_err(|_| Error::UploadBusy)
+            .map_err(|_| Error::UploadBusy)?;
+        Ok(UploadPermit {
+            _slot: slot,
+            _bulk_slot: bulk_slot,
+        })
     }
 
     pub(crate) fn file_path(directory: &Path, id: AssetId) -> PathBuf {

@@ -5,7 +5,7 @@ use crate::{
     ids::{AssetId, AssetSeriesId, ItemId},
     pagination::{Page, PageQuery, page_limit},
     scan::ScanFailure,
-    storage::{MAX_CHUNK_BYTES, Storage},
+    storage::{MAX_CHUNK_BYTES, Storage, UploadClass},
 };
 use axum::body::Body;
 use chrono::{DateTime, Utc};
@@ -191,6 +191,7 @@ pub(crate) async fn retry_scan(
 pub(crate) struct UploadChunk {
     pub(crate) offset: i64,
     pub(crate) sha256: Option<[u8; 32]>,
+    pub(crate) class: UploadClass,
     pub(crate) body: Body,
 }
 
@@ -206,7 +207,7 @@ pub(crate) async fn upload(
     let offset = chunk.offset;
     initial.check_offset(offset)?;
     let directory = storage.directory(&initial.storage_location)?.to_owned();
-    let slot = storage.permit()?;
+    let slot = storage.permit(chunk.class)?;
     let max = MAX_CHUNK_BYTES.min((initial.size_bytes - initial.uploaded_bytes) as u64);
     let (spool, length) = tokio::time::timeout(
         CHUNK_TIMEOUT,

@@ -2293,6 +2293,50 @@ async fn password_protected_pdf_reports_distinct_extraction_and_ocr_failure() ->
 }
 
 #[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database"]
+async fn password_protected_docx_reports_a_password_requirement() -> anyhow::Result<()> {
+    let server = TestServer::start().await?;
+    let admin = server.bootstrap().await?;
+    let item: Value = server
+        .create(
+            &admin.token,
+            "docx-password-status",
+            &note("DOCX status", "Fixture"),
+        )
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let bytes = include_bytes!("fixtures/password-required.docx");
+    let asset = server
+        .upload(&admin.token, &item["id"], "locked.docx", bytes)
+        .await?;
+    let TestClamd { scanner, received } = clamd(b"stream: OK\0").await?;
+    assert!(scanner.scan_one(&server.pool, &server.storage).await?);
+    assert_eq!(received.await??, bytes.as_slice());
+    assert!(extractor()?.run_one(&server.pool, &server.storage).await?);
+    let id = asset["id"].as_str().unwrap();
+    let result = server
+        .get_json(
+            &admin.token,
+            &format!("/v1/assets/{id}/extraction?include_text=true"),
+        )
+        .await?;
+    assert_eq!(result["status"], "failed");
+    assert_eq!(result["failure"], "password_required");
+    assert!(result.get("text").is_none());
+    let tool = server
+        .tool(
+            &admin.token,
+            "get_asset_extraction",
+            json!({"id": id, "include_text": true}),
+        )
+        .await?;
+    assert_eq!(tool["result"]["structuredContent"], result);
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database, libvips and Tesseract"]
 async fn photo_ocr_is_independent_of_embedded_extraction_and_private() -> anyhow::Result<()> {
     let server = TestServer::start().await?;
@@ -3161,7 +3205,8 @@ async fn hls_ladder_adds_4k_and_respects_rotated_portrait() -> anyhow::Result<()
 #[cfg(unix)]
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database and FFmpeg"]
-async fn hls_keeps_the_smallest_variant_playable_after_a_higher_tier_fails() -> anyhow::Result<()> {
+async fn hls_keeps_the_smallest_variant_playable_when_a_higher_tier_exceeds_disk_budget()
+-> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
     let server = TestServer::start().await?;
@@ -3176,11 +3221,11 @@ async fn hls_keeps_the_smallest_variant_playable_after_a_higher_tier_fails() -> 
     let ffmpeg = ffmpeg_executable();
     let ffmpeg = ffmpeg.canonicalize().unwrap_or(ffmpeg);
     let executable = ffmpeg.to_str().unwrap().replace('\'', "'\"'\"'");
-    let wrapper = server.storage_root.path().join("fail-higher-tier");
+    let wrapper = server.storage_root.path().join("fill-higher-tier");
     std::fs::write(
         &wrapper,
         format!(
-            "#!/bin/sh\nfor arg do\n case \"$arg\" in scale=1920:1080:*) exit 7;; esac\ndone\nexec '{executable}' \"$@\"\n"
+            "#!/bin/sh\nfor arg do\n case \"$arg\" in scale=1920:1080:*) dd if=/dev/zero of=seg-00000.m4s.tmp bs=1 count=1 seek=4294967296 2>/dev/null || exit 7; exec sleep 15;; esac\ndone\nexec '{executable}' \"$@\"\n"
         ),
     )?;
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700))?;
@@ -3196,6 +3241,7 @@ async fn hls_keeps_the_smallest_variant_playable_after_a_higher_tier_fails() -> 
     let metadata = format!("/v1/assets/{id}/video");
     let info = server.get_json(&admin.token, &metadata).await?;
     assert_eq!(info["status"], "failed", "{info}");
+    assert_eq!(info["failure"], "output_limit");
     assert_eq!(info["variants"].as_array().unwrap().len(), 1);
     let variant = &info["variants"][0];
     assert_eq!(variant["tier"], "p720");

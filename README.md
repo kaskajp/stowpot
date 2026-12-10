@@ -167,7 +167,7 @@ The REST and MCP extraction responses retain the namespaced tags in `metadata`. 
 
 Asset extraction accepts up to 128 MiB per image, PDF, or DOCX, subject to the upload and scan limits. DOCX document XML is capped at 8 MiB uncompressed. Embedded metadata output is capped at 64 KiB. Text is capped at 256 KiB and reports `truncated` when it exceeds that limit. The worker timeout defaults to 60 seconds and can be set with `STOWPOT_EXTRACTION_TIMEOUT_SECONDS`.
 
-If a PDF requires a password to open, both extraction and OCR report `failed` with `failure: password_required`. Stowpot does not accept document passwords.
+If a PDF requires a password to open, both extraction and OCR report `failed` with `failure: password_required`. Extraction also reports this status for password-protected Office Open XML DOCX files. Stowpot does not accept document passwords.
 
 ## Recognize text in images and scanned PDFs
 
@@ -210,7 +210,7 @@ docker compose run --rm stowpot video
 cargo run --locked -- video
 ```
 
-Add `--once` to process at most one job. Inputs are limited to 512 MiB and 30 minutes. The worker rejects renditions larger than 4 GiB before publishing. The default processing timeout is 30 minutes and can be set with `STOWPOT_VIDEO_TIMEOUT_SECONDS`. A retry removes temporary video files from interrupted attempts for that asset. Purging the asset also removes its temporary video files.
+Add `--once` to process at most one job. Inputs are limited to 512 MiB and 30 minutes. The worker checks the total temporary bytes for each rendition during encoding and stops FFmpeg when they exceed 4 GiB. It also checks the size before publishing. Writes can briefly exceed the limit between checks. Use a storage filesystem quota when a hard disk limit is required. The default processing timeout is 30 minutes and can be set with `STOWPOT_VIDEO_TIMEOUT_SECONDS`. A retry removes temporary video files from interrupted attempts for that asset. Purging the asset also removes its temporary video files.
 
 Use authenticated `GET /v1/assets/{id}/video` or MCP `get_asset_video` for status and the master playlist path. The master lists each completed variant as it becomes available, starting with the smallest. Send the bearer token on every playlist, initialization file, and segment request.
 

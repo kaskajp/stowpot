@@ -1,3 +1,5 @@
+mod encrypted_docx;
+
 use crate::{
     assets,
     credentials::Principal,
@@ -170,6 +172,18 @@ impl Extractor {
         if claim.size_bytes as u64 > INPUT_BYTES && !matches!(format, Format::Text) {
             return Err(Failure::InputLimit);
         }
+        if matches!(format, Format::Docx) && header.starts_with(encrypted_docx::COMPOUND_SIGNATURE)
+        {
+            let protected =
+                tokio::task::spawn_blocking(move || encrypted_docx::password_required(&path))
+                    .await
+                    .map_err(|_| Failure::InvalidDocument)??;
+            return if protected {
+                Err(Failure::PasswordRequired)
+            } else {
+                Ok(None)
+            };
+        }
 
         let mut metadata = Map::new();
         let (text, truncated) = match format {
@@ -248,7 +262,12 @@ fn detect_format(header: &[u8], filename: &str) -> Option<Format> {
     }
     let extension = Path::new(filename).extension()?.to_str()?;
     match extension.to_ascii_lowercase().as_str() {
-        "docx" if header.starts_with(b"PK\x03\x04") => Some(Format::Docx),
+        "docx"
+            if header.starts_with(b"PK\x03\x04")
+                || header.starts_with(encrypted_docx::COMPOUND_SIGNATURE) =>
+        {
+            Some(Format::Docx)
+        }
         "txt" | "md" | "markdown" => Some(Format::Text),
         _ => None,
     }

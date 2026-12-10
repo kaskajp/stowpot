@@ -1,3 +1,4 @@
+mod encoder;
 mod geometry;
 mod hls;
 mod scratch;
@@ -20,7 +21,10 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use geometry::{Plan, Tier};
-use hls::{INIT, MAX_DURATION_SECONDS, Manifest, PLAYLIST, Part, SEGMENT_PATTERN, SEGMENT_SECONDS};
+use hls::{
+    INIT, MAX_DURATION_SECONDS, MAX_VARIANT_BYTES, Manifest, PLAYLIST, Part, SEGMENT_PATTERN,
+    SEGMENT_SECONDS,
+};
 use schemars::JsonSchema;
 use serde::Serialize;
 use sqlx::{FromRow, PgPool, Postgres, Transaction};
@@ -316,15 +320,8 @@ impl VideoTranscoder {
                 PLAYLIST,
             ])
             .stdout(Stdio::null());
-        if !command
-            .status()
-            .await
-            .map_err(|_| Failure::ProcessorUnavailable)?
-            .success()
-        {
-            return Err(Failure::InvalidMedia);
-        }
-        Ok(())
+        let mut child = command.spawn().map_err(|_| Failure::ProcessorUnavailable)?;
+        encoder::monitor(&mut child, directory, MAX_VARIANT_BYTES).await
     }
 }
 

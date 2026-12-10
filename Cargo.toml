@@ -36,3 +36,4 @@ zip = { version = "8", default-features = false, features = ["deflate"] }
 walkdir = "2.5"
 fs4 = "1.1.1"
 jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto"] }
+cfb = "0.17.0"

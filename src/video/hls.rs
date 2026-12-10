@@ -10,9 +10,9 @@ pub(super) const INIT: &str = "init.mp4";
 pub(super) const SEGMENT_PATTERN: &str = "seg-%05d.m4s";
 pub(super) const SEGMENT_SECONDS: u32 = 4;
 pub(super) const MAX_DURATION_SECONDS: u32 = 1800;
-const MAX_SEGMENTS: i32 = 460;
+pub(super) const MAX_SEGMENTS: i32 = 460;
 const MAX_PLAYLIST_BYTES: u64 = 256 * 1024;
-const MAX_VARIANT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+pub(super) const MAX_VARIANT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 pub(super) enum Part {
     Playlist,

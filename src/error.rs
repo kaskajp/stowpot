@@ -20,6 +20,8 @@ pub(crate) enum Error {
     TypeNotFound,
     #[error("asset not found")]
     AssetNotFound,
+    #[error("import session not found")]
+    ImportNotFound,
     #[error("requested byte range cannot be served")]
     RangeNotSatisfiable(u64),
     #[error("token not found")]
@@ -76,6 +78,7 @@ impl Error {
             | Self::UserNotFound
             | Self::TypeNotFound
             | Self::AssetNotFound
+            | Self::ImportNotFound
             | Self::TokenNotFound => "not_found",
             Self::Conflict(_) => "conflict",
             Self::RangeNotSatisfiable(_) => "range_not_satisfiable",

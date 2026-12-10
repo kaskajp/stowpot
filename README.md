@@ -116,6 +116,8 @@ Put the session directory outside the source folder. After interruption, rerun w
 
 The client writes JSON Lines to stdout with per-file status and a final summary. `processing_files` are fully uploaded and awaiting scan clearance. Rerunning the same session refreshes their status without reuploading completed files. Failed entries produce a nonzero exit code.
 
+Use the summary's `session_id` to inspect aggregate progress with `GET /v1/imports/{id}` or MCP `get_import`. Use `GET /v1/imports/{id}/files` or MCP `list_import_files` to page through registered paths and their current upload and scan status. Errors that occur before the server receives a file, such as a local read failure, appear in the client's JSONL output.
+
 ## Scan and download files
 
 Run a ClamAV daemon (`clamd`) on a private interface reachable from the worker. Set `AlertExceedsMax yes` and `AlertEncrypted yes` in `clamd.conf` so skipped content is flagged. Configure `StreamMaxLength` and `MaxFileSize` at least as high as the worker's `STOWPOT_SCAN_MAX_BYTES`. The worker defaults to 100 MiB per file and ClamAV's engine ceiling is just under 2 GiB. Files beyond the configured scan limit stay private and report `scan_limit`. [ClamAV configuration reference](https://github.com/Cisco-Talos/clamav/blob/main/etc/clamd.conf.sample)
@@ -165,6 +167,8 @@ The REST and MCP extraction responses retain the namespaced tags in `metadata`. 
 
 Asset extraction accepts up to 128 MiB per image, PDF, or DOCX, subject to the upload and scan limits. DOCX document XML is capped at 8 MiB uncompressed. Embedded metadata output is capped at 64 KiB. Text is capped at 256 KiB and reports `truncated` when it exceeds that limit. The worker timeout defaults to 60 seconds and can be set with `STOWPOT_EXTRACTION_TIMEOUT_SECONDS`.
 
+If a PDF requires a password to open, both extraction and OCR report `failed` with `failure: password_required`. Stowpot does not accept document passwords.
+
 ## Recognize text in images and scanned PDFs
 
 The OCR worker processes cleared files using local Tesseract. Run it with the same database and storage settings as the API. Compose includes Tesseract with the English model and the required Poppler tools. A native worker needs `tesseract`, `pdftotext`, and `pdftoppm` on PATH. Set `STOWPOT_TESSERACT`, `STOWPOT_PDFTOTEXT`, or `STOWPOT_PDFTOPPM` to use explicit executable paths.
@@ -206,7 +210,7 @@ docker compose run --rm stowpot video
 cargo run --locked -- video
 ```
 
-Add `--once` to process at most one job. Inputs are limited to 512 MiB and 30 minutes. The worker caps each rendition at 4 GiB. The default processing timeout is 30 minutes and can be set with `STOWPOT_VIDEO_TIMEOUT_SECONDS`.
+Add `--once` to process at most one job. Inputs are limited to 512 MiB and 30 minutes. The worker rejects renditions larger than 4 GiB before publishing. The default processing timeout is 30 minutes and can be set with `STOWPOT_VIDEO_TIMEOUT_SECONDS`. A retry removes temporary video files from interrupted attempts for that asset. Purging the asset also removes its temporary video files.
 
 Use authenticated `GET /v1/assets/{id}/video` or MCP `get_asset_video` for status and the master playlist path. The master lists each completed variant as it becomes available, starting with the smallest. Send the bearer token on every playlist, initialization file, and segment request.
 

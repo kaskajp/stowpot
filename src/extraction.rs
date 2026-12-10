@@ -180,7 +180,7 @@ impl Extractor {
             Format::Pdf => {
                 let mut command = processing::command(&self.pdftotext);
                 command.args(["-enc", "UTF-8"]).arg(&path).arg("-");
-                decode_text(read_output(command, TEXT_BYTES, None).await?)?
+                decode_text(processing::read_pdf_output(command, TEXT_BYTES).await?)?
             }
             Format::Docx => tokio::task::spawn_blocking(move || read_docx(&path))
                 .await

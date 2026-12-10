@@ -2231,6 +2231,68 @@ async fn scanned_word_fixture(server: &TestServer, word: &str) -> anyhow::Result
 }
 
 #[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database and Poppler"]
+async fn password_protected_pdf_reports_distinct_extraction_and_ocr_failure() -> anyhow::Result<()>
+{
+    let server = TestServer::start().await?;
+    let admin = server.bootstrap().await?;
+    let item: Value = server
+        .create(
+            &admin.token,
+            "pdf-password-status",
+            &note("PDF status", "Fixtures"),
+        )
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let extraction = extractor()?;
+    let ocr = ocr_worker()?;
+    for (filename, bytes, failure) in [
+        (
+            "locked.pdf",
+            include_bytes!("fixtures/password-required.pdf").as_slice(),
+            "password_required",
+        ),
+        (
+            "damaged.pdf",
+            b"%PDF-1.4\nno valid objects".as_slice(),
+            "invalid_document",
+        ),
+    ] {
+        let asset = server
+            .upload(&admin.token, &item["id"], filename, bytes)
+            .await?;
+        let TestClamd { scanner, received } = clamd(b"stream: OK\0").await?;
+        assert!(scanner.scan_one(&server.pool, &server.storage).await?);
+        assert_eq!(received.await??, bytes);
+        assert!(extraction.run_one(&server.pool, &server.storage).await?);
+        assert!(ocr.run_one(&server.pool, &server.storage).await?);
+        let id = asset["id"].as_str().unwrap();
+        let result = server
+            .get_json(
+                &admin.token,
+                &format!("/v1/assets/{id}/extraction?include_text=true"),
+            )
+            .await?;
+        assert_eq!(result["status"], "failed");
+        assert_eq!(result["failure"], failure);
+        assert_eq!(result["ocr"]["status"], "failed");
+        assert_eq!(result["ocr"]["failure"], failure);
+        assert!(result.get("text").is_none());
+        let tool = server
+            .tool(
+                &admin.token,
+                "get_asset_extraction",
+                json!({"id": id, "include_text": true}),
+            )
+            .await?;
+        assert_eq!(tool["result"]["structuredContent"], result);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database, libvips and Tesseract"]
 async fn photo_ocr_is_independent_of_embedded_extraction_and_private() -> anyhow::Result<()> {
     let server = TestServer::start().await?;
@@ -2405,6 +2467,12 @@ async fn folder_import_resumes_a_committed_chunk_and_rejects_changed_source_byte
         first_stdout.contains("upload chunk returned HTTP 503"),
         "{first_stdout}"
     );
+    let interrupted_summary: Value = serde_json::from_str(first_stdout.lines().last().unwrap())?;
+    let import_id = interrupted_summary["session_id"].as_str().unwrap();
+    let import_path = format!("/v1/imports/{import_id}");
+    let import_files_path = format!("{import_path}/files");
+    let reader =
+        credentials::issue_token(&server.pool, admin.user_id, credentials::Scope::Read).await?;
     let listing = server.get_json(&admin.token, "/v1/items").await?;
     let item_id = listing["items"][0]["id"].as_str().unwrap();
     let path = format!("/v1/items/{item_id}");
@@ -2420,6 +2488,23 @@ async fn folder_import_resumes_a_committed_chunk_and_rejects_changed_source_byte
     assert_eq!(asset["status"], "uploading");
     assert_eq!(asset["uploaded_bytes"], FIRST_CHUNK);
     let asset_id = asset["id"].as_str().unwrap();
+    let active = server.get_json(&reader.token, &import_path).await?;
+    assert_eq!(active["uploading_files"], 1);
+    assert_eq!(active["uploaded_bytes"], FIRST_CHUNK);
+    assert_eq!(active["total_bytes"], contents.len());
+    let files = server.get_json(&reader.token, &import_files_path).await?;
+    assert_eq!(files["items"][0]["relative_path"], "work orders/report.txt");
+    assert_eq!(files["items"][0]["asset_id"], asset_id);
+    assert_eq!(files["items"][0]["status"], "uploading");
+    assert_eq!(
+        server
+            .request(Method::PUT, &import_files_path, &reader.token)
+            .json(&json!({"relative_path":"work orders/report.txt", "asset_id":asset_id}))
+            .send()
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
     stop_after_first.store(false, Ordering::Relaxed);
 
     let held = temp.path().join("held.txt");
@@ -2473,8 +2558,59 @@ async fn folder_import_resumes_a_committed_chunk_and_rejects_changed_source_byte
     #[cfg(unix)]
     assert_eq!(events.last().unwrap()["skipped_entries"], 1);
 
+    // Keep the v1 checkpoints and server assets even after removing a completed source file.
+    std::fs::remove_file(source.join("empty.txt"))?;
+    sqlx::query("DELETE FROM import_sessions WHERE id = $1")
+        .bind(Uuid::parse_str(import_id)?)
+        .execute(&server.pool)
+        .await?;
     let again = command().output().await?;
     assert!(again.status.success());
+    let summary = server.get_json(&reader.token, &import_path).await?;
+    assert_eq!(summary["total_files"], 2);
+    assert_eq!(summary["processing_files"], 2);
+    assert_eq!(summary["uploaded_bytes"], contents.len());
+    let tool_summary = server
+        .tool(&reader.token, "get_import", json!({"id":import_id}))
+        .await?;
+    assert_eq!(tool_summary["result"]["structuredContent"], summary);
+    let first_page = server
+        .get_json(&reader.token, &format!("{import_files_path}?limit=1"))
+        .await?;
+    let cursor = first_page["next_cursor"].as_str().unwrap();
+    let second_page = server
+        .tool(
+            &reader.token,
+            "list_import_files",
+            json!({"id":import_id,"cursor":cursor,"limit":1}),
+        )
+        .await?;
+    let remaining = &second_page["result"]["structuredContent"];
+    assert_eq!(first_page["items"].as_array().unwrap().len(), 1);
+    assert_eq!(remaining["items"].as_array().unwrap().len(), 1);
+    assert_ne!(
+        first_page["items"][0]["asset_id"],
+        remaining["items"][0]["asset_id"]
+    );
+    assert!(remaining["next_cursor"].is_null());
+    assert_eq!(
+        server
+            .request(Method::PUT, &import_files_path, &admin.token)
+            .json(&json!({"relative_path":"../private.txt","asset_id":asset_id}))
+            .send()
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        server
+            .request(Method::PUT, &import_files_path, &admin.token)
+            .json(&json!({"relative_path":"another.txt","asset_id":asset_id}))
+            .send()
+            .await?
+            .status(),
+        StatusCode::CONFLICT
+    );
     let listing = server.get_json(&admin.token, "/v1/items").await?;
     assert_eq!(listing["items"].as_array().unwrap().len(), 2);
     let assets = server.get_json(&admin.token, &assets_path).await?;

@@ -40,7 +40,9 @@ impl Failure {
 impl From<processing::Failure> for Failure {
     fn from(failure: processing::Failure) -> Self {
         match failure {
-            processing::Failure::InvalidDocument => Self::InvalidMedia,
+            processing::Failure::InvalidDocument | processing::Failure::PasswordRequired => {
+                Self::InvalidMedia
+            }
             processing::Failure::InputLimit => Self::InputLimit,
             processing::Failure::OutputLimit => Self::OutputLimit,
             processing::Failure::StorageUnavailable => Self::StorageUnavailable,

@@ -8,6 +8,7 @@ use crate::{
     extraction::{self, Extraction},
     grants::{self, IssuedGrant},
     ids::{AssetId, ContentTypeId, ItemId, MediaGrantId},
+    imports::{self, ImportFile, ImportSummary},
     items,
     lifecycle::{self, Archive, TrashedAsset},
     pagination::{Page, PageQuery},
@@ -36,6 +37,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
 use sqlx::PgPool;
+use uuid::Uuid;
 
 const THUMBNAIL_APP: &str = "ui://stowpot/thumbnail-v3.html";
 const APP_HTML: &str = "text/html;profile=mcp-app";
@@ -80,6 +82,20 @@ struct AssetHistoryInput {
 #[serde(deny_unknown_fields)]
 struct AssetInputId {
     id: AssetId,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ImportInputId {
+    id: Uuid,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ListImportFilesInput {
+    id: Uuid,
+    cursor: Option<AssetId>,
+    limit: Option<u16>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -367,6 +383,49 @@ impl CmsTools {
             .await
             .map(Json)
             .map_err(tool_error)
+    }
+
+    #[tool(
+        description = "Get upload byte counts and file processing progress for a folder import.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn get_import(
+        &self,
+        Parameters(input): Parameters<ImportInputId>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<Json<ImportSummary>, CallToolResult> {
+        imports::get(
+            &self.pool,
+            principal(&context).map_err(tool_error)?,
+            input.id,
+        )
+        .await
+        .map(Json)
+        .map_err(tool_error)
+    }
+
+    #[tool(
+        description = "List visible files and their asset status for a folder import. Use next_cursor for the next page.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn list_import_files(
+        &self,
+        Parameters(input): Parameters<ListImportFilesInput>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<Json<Page<ImportFile, AssetId>>, CallToolResult> {
+        let page = PageQuery {
+            cursor: input.cursor,
+            limit: input.limit,
+        };
+        imports::list_files(
+            &self.pool,
+            principal(&context).map_err(tool_error)?,
+            input.id,
+            page,
+        )
+        .await
+        .map(Json)
+        .map_err(tool_error)
     }
 
     #[tool(

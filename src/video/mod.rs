@@ -1,5 +1,8 @@
 mod geometry;
 mod hls;
+mod scratch;
+
+pub(crate) use scratch::remove_asset_scratch;
 
 use crate::{
     assets,
@@ -152,6 +155,14 @@ impl VideoTranscoder {
         let directory = storage
             .directory(&claim.storage_location)
             .map_err(|_| Failure::StorageUnavailable)?;
+        let Some(workspace) = claim_scratch(pool, directory, claim).await? else {
+            return Ok(None);
+        };
+        if claim.attempts > 1 {
+            scratch::reclaim(workspace.path(), claim.attempts)
+                .await
+                .map_err(|_| Failure::StorageUnavailable)?;
+        }
         let Some(source) = self.source(directory, claim).await? else {
             return Ok(Some(Status::Unsupported));
         };
@@ -167,15 +178,12 @@ impl VideoTranscoder {
             .iter()
             .filter(|plan| !published.contains(&plan.tier))
         {
-            let directory_owned = directory.to_owned();
-            let temporary = tokio::task::spawn_blocking(move || {
-                tempfile::Builder::new()
-                    .prefix(".video-")
-                    .tempdir_in(directory_owned)
-            })
-            .await
-            .map_err(|_| Failure::StorageUnavailable)?
-            .map_err(|_| Failure::StorageUnavailable)?;
+            let workspace_path = workspace.path().to_owned();
+            let temporary =
+                tokio::task::spawn_blocking(move || tempfile::tempdir_in(workspace_path))
+                    .await
+                    .map_err(|_| Failure::StorageUnavailable)?
+                    .map_err(|_| Failure::StorageUnavailable)?;
             self.render(&source, plan, temporary.path()).await?;
             let manifest = Manifest::validate(temporary.path()).await?;
             if !publish(pool, claim, directory, temporary.path(), plan, manifest).await? {
@@ -318,6 +326,42 @@ impl VideoTranscoder {
         }
         Ok(())
     }
+}
+
+async fn claim_scratch(
+    pool: &PgPool,
+    directory: &Path,
+    claim: &Claim,
+) -> Result<Option<tempfile::TempDir>, JobError> {
+    let mut transaction = pool.begin().await?;
+    let active = sqlx::query_scalar::<_, bool>(
+        "SELECT true FROM asset_video v
+         JOIN assets a ON (a.workspace_id, a.id) = (v.workspace_id, v.asset_id)
+         WHERE (v.workspace_id, v.asset_id, v.claim_id) = ($1, $2, $3)
+           AND v.status = 'pending' AND v.lease_until > now() AND a.trashed_at IS NULL
+         FOR UPDATE OF v, a",
+    )
+    .bind(claim.workspace_id)
+    .bind(claim.asset_id)
+    .bind(claim.claim_id)
+    .fetch_optional(&mut *transaction)
+    .await?;
+    if active.is_none() {
+        return Ok(None);
+    }
+
+    let parent = scratch::asset_root(directory, claim.asset_id);
+    let name = format!("{}-{}", claim.attempts, claim.claim_id);
+    // Keep the claim locked even if the caller times out during directory creation.
+    let (transaction, workspace) = tokio::task::spawn_blocking(move || {
+        let workspace = scratch::create(&parent, &name)?;
+        Ok::<_, std::io::Error>((transaction, workspace))
+    })
+    .await
+    .map_err(|_| Failure::StorageUnavailable)?
+    .map_err(|_| Failure::StorageUnavailable)?;
+    transaction.commit().await?;
+    Ok(Some(workspace))
 }
 
 pub(crate) async fn enqueue(

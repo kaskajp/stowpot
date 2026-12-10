@@ -11,6 +11,7 @@ use crate::{
     ids::{
         AssetId, AuditEventId, ContentTypeId, ItemId, MediaGrantId, TokenId, UserId, VideoVariantId,
     },
+    imports::{self, ImportFile, ImportFileInput, ImportSummary},
     items::{self, CreateOutcome, Item, ItemInput, ItemPage, ListInput},
     lifecycle::{self, Archive, AuditEvent, Retention, TrashedAsset},
     mcp::CmsTools,
@@ -130,6 +131,11 @@ pub fn router_with_options(
         .route("/v1/assets/{id}/thumbnail", get(get_thumbnail))
         .route("/v1/assets/{id}/thumbnail/content", get(read_thumbnail))
         .route("/v1/assets/{id}/scan-retry", post(retry_asset_scan))
+        .route("/v1/imports/{id}", get(get_import).put(open_import))
+        .route(
+            "/v1/imports/{id}/files",
+            get(list_import_files).put(register_import_file),
+        )
         .route("/v1/storage-locations", get(list_storage_locations))
         .route("/v1/content-types", get(list_types).post(create_type))
         .route("/v1/content-types/{id}", get(get_type).put(revise_type))
@@ -794,6 +800,50 @@ async fn list_assets(
     assets::list(&pool, principal, id, page).await.map(Json)
 }
 
+async fn open_import(
+    State(pool): State<PgPool>,
+    Extension(principal): Extension<Principal>,
+    path: Result<Path<Uuid>, axum::extract::rejection::PathRejection>,
+) -> Result<StatusCode, Error> {
+    let Path(id) = path.map_err(|_| Error::Invalid("invalid import ID"))?;
+    imports::open(&pool, principal, id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn register_import_file(
+    State(pool): State<PgPool>,
+    Extension(principal): Extension<Principal>,
+    path: Result<Path<Uuid>, axum::extract::rejection::PathRejection>,
+    body: Result<Json<ImportFileInput>, JsonRejection>,
+) -> Result<StatusCode, Error> {
+    let Path(id) = path.map_err(|_| Error::Invalid("invalid import ID"))?;
+    let Json(input) = body.map_err(json_error)?;
+    imports::register_file(&pool, principal, id, input).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn get_import(
+    State(pool): State<PgPool>,
+    Extension(principal): Extension<Principal>,
+    path: Result<Path<Uuid>, axum::extract::rejection::PathRejection>,
+) -> Result<Json<ImportSummary>, Error> {
+    let Path(id) = path.map_err(|_| Error::Invalid("invalid import ID"))?;
+    imports::get(&pool, principal, id).await.map(Json)
+}
+
+async fn list_import_files(
+    State(pool): State<PgPool>,
+    Extension(principal): Extension<Principal>,
+    path: Result<Path<Uuid>, axum::extract::rejection::PathRejection>,
+    query: Result<Query<PageQuery<AssetId>>, axum::extract::rejection::QueryRejection>,
+) -> Result<Json<Page<ImportFile, AssetId>>, Error> {
+    let Path(id) = path.map_err(|_| Error::Invalid("invalid import ID"))?;
+    let Query(page) = query.map_err(|_| Error::Invalid("invalid cursor or limit"))?;
+    imports::list_files(&pool, principal, id, page)
+        .await
+        .map(Json)
+}
+
 async fn list_storage_locations(Extension(storage): Extension<Storage>) -> Json<Locations> {
     Json(storage.list())
 }
@@ -1068,6 +1118,7 @@ impl IntoResponse for Error {
             | Self::UserNotFound
             | Self::TypeNotFound
             | Self::AssetNotFound
+            | Self::ImportNotFound
             | Self::TokenNotFound => StatusCode::NOT_FOUND,
             Self::Conflict(_) | Self::UploadOffset(_) => StatusCode::CONFLICT,
             Self::RangeNotSatisfiable(_) => StatusCode::RANGE_NOT_SATISFIABLE,

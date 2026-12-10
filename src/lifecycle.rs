@@ -9,6 +9,7 @@ use crate::{
     items::{self, Item},
     pagination::{Page, PageQuery, page_limit},
     storage::Storage,
+    video,
 };
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
@@ -405,6 +406,7 @@ async fn remove_bytes(pool: &PgPool, storage: &Storage, claim: &PurgeClaim) -> a
     .bind(claim.id)
     .fetch_all(pool)
     .await?;
+    video::remove_asset_scratch(directory, claim.id).await?;
     remove_file(&Storage::file_path(directory, claim.id)).await?;
     remove_file(&Storage::thumbnail_path(directory, claim.id)).await?;
     if let Some(audio) = audio {

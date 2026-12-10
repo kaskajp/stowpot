@@ -33,6 +33,12 @@ struct Manifest {
 #[serde(transparent)]
 pub(super) struct ImportId(Uuid);
 
+impl std::fmt::Display for ImportId {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 pub(super) struct Checkpoint {
     relative_path: String,
@@ -45,6 +51,11 @@ pub(super) struct Checkpoint {
 pub(super) struct Uploaded {
     pub(super) item_id: ItemId,
     pub(super) asset_id: AssetId,
+}
+
+pub(super) struct MissingSource {
+    pub(super) relative_path: String,
+    pub(super) uploaded: Option<Uploaded>,
 }
 
 #[derive(Deserialize, Eq, PartialEq, Serialize)]
@@ -171,7 +182,7 @@ impl Session {
 
     pub(super) fn missing_sources(
         &self,
-    ) -> anyhow::Result<impl Iterator<Item = anyhow::Result<String>> + '_> {
+    ) -> anyhow::Result<impl Iterator<Item = anyhow::Result<MissingSource>> + '_> {
         Ok(self
             .checkpoints
             .read_dir()?
@@ -181,7 +192,7 @@ impl Session {
     fn missing_source(
         &self,
         entry: std::io::Result<fs::DirEntry>,
-    ) -> anyhow::Result<Option<String>> {
+    ) -> anyhow::Result<Option<MissingSource>> {
         let path = entry?.path();
         if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
             return Ok(None);
@@ -189,10 +200,16 @@ impl Session {
         let Some(checkpoint) = read_json::<Checkpoint>(&path)? else {
             return Ok(None);
         };
-        if checkpoint.uploaded.is_some() {
-            return Ok(None);
-        }
-        let source = self.source().join(&checkpoint.relative_path);
+        let relative = Path::new(&checkpoint.relative_path);
+        ensure!(
+            !checkpoint.relative_path.is_empty()
+                && relative
+                    .components()
+                    .all(|part| matches!(part, Component::Normal(_)))
+                && self.checkpoint_path(&checkpoint.relative_path) == path,
+            "invalid source path in import checkpoint"
+        );
+        let source = self.source().join(relative);
         if source.is_file()
             && source
                 .canonicalize()
@@ -200,7 +217,10 @@ impl Session {
         {
             return Ok(None);
         }
-        Ok(Some(checkpoint.relative_path))
+        Ok(Some(MissingSource {
+            relative_path: checkpoint.relative_path,
+            uploaded: checkpoint.uploaded,
+        }))
     }
 }
 

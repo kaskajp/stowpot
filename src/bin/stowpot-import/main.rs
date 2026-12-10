@@ -104,6 +104,7 @@ async fn main() -> anyhow::Result<()> {
         api.base().as_str(),
         &args.storage_location,
     )?;
+    api.open_import(session.id()).await?;
 
     let (send, receive) = mpsc::channel(usize::from(args.jobs) * 2);
     let root = session.source().to_owned();
@@ -167,10 +168,18 @@ async fn main() -> anyhow::Result<()> {
     }
     walker.await?;
     if session.resumed {
-        for path in session.missing_sources()? {
+        for source in session.missing_sources()? {
+            let source = source?;
+            if let Some(uploaded) = source.uploaded {
+                if let Some(asset) = api.find_uploaded(uploaded).await? {
+                    api.register_import_file(session.id(), &source.relative_path, asset.id)
+                        .await?;
+                }
+                continue;
+            }
             counts.failed_files += 1;
             emit(Event::Failed {
-                path: &path?,
+                path: &source.relative_path,
                 error: "unfinished upload source is missing or is no longer a regular file"
                     .to_owned(),
             })?;
@@ -280,6 +289,8 @@ async fn import_file(
         asset.size_bytes == size && asset.uploaded_bytes <= size,
         "the server returned a different upload size"
     );
+    api.register_import_file(session.id(), relative_path, asset.id)
+        .await?;
     let resumed_from = asset.uploaded_bytes;
     if asset.status == Status::Uploading {
         ensure!(

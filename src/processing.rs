@@ -2,15 +2,19 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::{io::ErrorKind, path::Path, process::Stdio};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    process::Command,
+    io::{self, AsyncReadExt, AsyncWriteExt},
+    process::{ChildStderr, Command},
 };
+
+const PDF_DIAGNOSTIC_BYTES: u64 = 4 * 1024;
+const PDF_PASSWORD_ERROR: &[u8] = b"Command Line Error: Incorrect password";
 
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, Serialize, sqlx::Type)]
 #[serde(rename_all = "snake_case")]
 #[sqlx(type_name = "stowpot_extraction_failure", rename_all = "snake_case")]
 pub(crate) enum Failure {
     InvalidDocument,
+    PasswordRequired,
     InputLimit,
     OutputLimit,
     StorageUnavailable,
@@ -49,6 +53,11 @@ pub(crate) fn command(executable: &Path) -> Command {
     command
 }
 
+pub(crate) async fn read_pdf_output(mut command: Command, limit: usize) -> Result<Output, Failure> {
+    command.env("LC_ALL", "C").stderr(Stdio::piped());
+    read_output(command, limit, None).await
+}
+
 pub(crate) async fn read_output(
     mut command: Command,
     limit: usize,
@@ -63,6 +72,7 @@ pub(crate) async fn read_output(
         .map_err(|_| Failure::ProcessorUnavailable)?;
     let stdout = child.stdout.take().ok_or(Failure::ProcessorUnavailable)?;
     let stdin = child.stdin.take();
+    let stderr = child.stderr.take();
     let send = async move {
         if let Some(input) = input {
             let mut stdin = stdin.ok_or(Failure::ProcessorUnavailable)?;
@@ -81,22 +91,45 @@ pub(crate) async fn read_output(
             .read_to_end(&mut bytes)
             .await
             .map_err(|_| Failure::InvalidDocument)?;
-        Ok(bytes)
+        let truncated = bytes.len() > limit;
+        if truncated {
+            child.kill().await.map_err(|_| Failure::OutputLimit)?;
+            bytes.truncate(limit);
+            return Ok((Output { bytes, truncated }, None));
+        }
+        let status = child.wait().await.map_err(|_| Failure::InvalidDocument)?;
+        Ok((Output { bytes, truncated }, Some(status)))
     };
-    let ((), mut bytes) = tokio::try_join!(send, receive)?;
-    let truncated = bytes.len() > limit;
-    if truncated {
-        child.kill().await.map_err(|_| Failure::OutputLimit)?;
-        bytes.truncate(limit);
-    } else if !child
-        .wait()
-        .await
-        .map_err(|_| Failure::InvalidDocument)?
-        .success()
+    let ((), (output, status), diagnostics) =
+        tokio::try_join!(send, receive, read_diagnostics(stderr))?;
+    if let Some(status) = status
+        && !status.success()
     {
+        if status.code() == Some(1) && diagnostics.trim_ascii_end() == PDF_PASSWORD_ERROR {
+            return Err(Failure::PasswordRequired);
+        }
         return Err(Failure::InvalidDocument);
     }
-    Ok(Output { bytes, truncated })
+    Ok(output)
+}
+
+async fn read_diagnostics(stderr: Option<ChildStderr>) -> Result<Vec<u8>, Failure> {
+    let mut diagnostics = Vec::new();
+    if let Some(mut stderr) = stderr {
+        (&mut stderr)
+            .take(PDF_DIAGNOSTIC_BYTES + 1)
+            .read_to_end(&mut diagnostics)
+            .await
+            .map_err(|_| Failure::InvalidDocument)?;
+        if diagnostics.len() as u64 > PDF_DIAGNOSTIC_BYTES {
+            // Keep draining so a noisy processor cannot block before exiting.
+            diagnostics.clear();
+            io::copy(&mut stderr, &mut io::sink())
+                .await
+                .map_err(|_| Failure::InvalidDocument)?;
+        }
+    }
+    Ok(diagnostics)
 }
 
 pub(crate) fn decode_text(output: Output) -> Result<(String, bool), Failure> {

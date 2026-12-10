@@ -64,6 +64,8 @@ Open a result with `get_item` using its `id`. When creating typed content, set `
 | --- | --- | --- |
 | `list_storage_locations` | None | Read. Lists configured storage names. |
 | `list_item_assets` | `item_id`, optional `cursor`, `limit` | Read. Lists an item’s attachments. |
+| `get_import` | `id` | Read. Returns upload and scan counts for registered files. Use the importer's `session_id` as `id`. |
+| `list_import_files` | `id`, optional `cursor`, `limit` | Read. Pages through registered source paths, asset and item IDs, upload offsets, and scan status. |
 | `create_asset_upload` | `item_id`, `file`, optional `idempotency_key` | Write. Reserves an upload. `file` contains `filename`, `size_bytes`, and optional `storage_location`. |
 | `create_asset_replacement` | `id`, `file`, `idempotency_key` | Write. Stages a replacement in the same file series. The old revision stays current until the replacement clears scanning. |
 | `get_asset` | `id` | Read. Returns metadata, processing status, and committed upload offset. |

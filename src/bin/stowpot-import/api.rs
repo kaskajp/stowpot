@@ -1,4 +1,4 @@
-use crate::session::Uploaded;
+use crate::session::{ImportId, Uploaded};
 use anyhow::{Context, ensure};
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, Url};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -104,6 +104,23 @@ impl Api {
         Ok(())
     }
 
+    pub(super) async fn open_import(&self, id: &ImportId) -> anyhow::Result<()> {
+        let request = self.request(Method::PUT, &format!("v1/imports/{id}"))?;
+        Self::expect_no_content(request, "open folder import").await
+    }
+
+    pub(super) async fn register_import_file(
+        &self,
+        id: &ImportId,
+        relative_path: &str,
+        asset_id: AssetId,
+    ) -> anyhow::Result<()> {
+        let request = self
+            .request(Method::PUT, &format!("v1/imports/{id}/files"))?
+            .json(&json!({"relative_path":relative_path,"asset_id":asset_id}));
+        Self::expect_no_content(request, "register import file").await
+    }
+
     pub(super) async fn begin(
         &self,
         filename: &str,
@@ -133,15 +150,26 @@ impl Api {
     }
 
     pub(super) async fn get_uploaded(&self, uploaded: Uploaded) -> anyhow::Result<Asset> {
+        self.find_uploaded(uploaded)
+            .await?
+            .context("the previously uploaded asset was not found")
+    }
+
+    pub(super) async fn find_uploaded(&self, uploaded: Uploaded) -> anyhow::Result<Option<Asset>> {
         let request = self.request(Method::GET, &format!("v1/assets/{}", uploaded.asset_id))?;
-        let asset: Asset = Self::send(request, "check previously uploaded asset").await?;
+        let operation = "check previously uploaded asset";
+        let response = Self::response(request, operation).await?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let asset: Asset = Self::decode(response, operation).await?;
         ensure!(
             asset.id == uploaded.asset_id
                 && asset.item_id == uploaded.item_id
                 && asset.status != Status::Uploading,
             "the asset no longer matches the completed checkpoint"
         );
-        Ok(asset)
+        Ok(Some(asset))
     }
 
     pub(super) async fn chunk(
@@ -212,6 +240,16 @@ impl Api {
             .await
             .map_err(reqwest::Error::without_url)
             .with_context(|| operation.to_owned())
+    }
+
+    async fn expect_no_content(request: RequestBuilder, operation: &str) -> anyhow::Result<()> {
+        let response = Self::response(request, operation).await?;
+        ensure!(
+            response.status() == StatusCode::NO_CONTENT,
+            "{operation} returned HTTP {}",
+            response.status().as_u16()
+        );
+        Ok(())
     }
 
     async fn decode<T: DeserializeOwned>(response: Response, operation: &str) -> anyhow::Result<T> {

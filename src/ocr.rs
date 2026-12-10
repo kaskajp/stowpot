@@ -214,7 +214,7 @@ impl OcrWorker {
             .arg(path)
             .arg("-");
         let (embedded, probe_truncated) =
-            decode_text(read_output(probe, MAX_PDF_PROBE_BYTES, None).await?)?;
+            decode_text(processing::read_pdf_output(probe, MAX_PDF_PROBE_BYTES).await?)?;
         // A truncated probe can end inside a page. Only inspect complete page records.
         let Some((complete, trailing)) = embedded.rsplit_once('\x0c') else {
             return if probe_truncated {
@@ -257,7 +257,8 @@ impl OcrWorker {
                 ])
                 .arg(path);
             let raster =
-                read_output(render, PDF_RENDER_SIDE * PDF_RENDER_SIDE + 1024, None).await?;
+                processing::read_pdf_output(render, PDF_RENDER_SIDE * PDF_RENDER_SIDE + 1024)
+                    .await?;
             if raster.truncated {
                 return Err(Failure::OutputLimit);
             }

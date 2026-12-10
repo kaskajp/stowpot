@@ -282,6 +282,76 @@ paths:
         '409': { $ref: '#/components/responses/Error' }
         '413': { $ref: '#/components/responses/Error' }
         '415': { $ref: '#/components/responses/Error' }
+  /v1/imports/{id}:
+    parameters:
+      - { $ref: '#/components/parameters/ResourceId' }
+    put:
+      operationId: openImport
+      summary: Register or reopen a durable import session
+      responses:
+        '204': { description: The session exists. }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+    get:
+      operationId: getImport
+      summary: Inspect progress for the registered files in an import
+      responses:
+        '200':
+          description: Progress derived from current upload and scan status.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ImportProgress' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /v1/imports/{id}/files:
+    parameters:
+      - { $ref: '#/components/parameters/ResourceId' }
+    put:
+      operationId: registerImportFile
+      summary: Associate a relative source path and asset with the import session
+      description: Requires item editing permission. Repeating an association has no effect.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [relative_path, asset_id]
+              properties:
+                relative_path: { type: string, example: photos/bridge.jpg }
+                asset_id: { type: string, format: uuid }
+      responses:
+        '204': { description: The association exists. }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+    get:
+      operationId: listImportFiles
+      summary: Inspect registered paths and their upload and scan status
+      parameters:
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/Limit' }
+      responses:
+        '200':
+          description: A page of registered assets. Trashed assets are excluded.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/ImportFile' }
+                  next_cursor: { type: [string, 'null'], format: uuid }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
   /v1/assets/{id}:
     parameters:
       - { $ref: '#/components/parameters/ResourceId' }
@@ -1415,6 +1485,32 @@ components:
           type: string
           enum: [scanner_unavailable, timed_out, invalid_response, storage_read_failed, size_mismatch, scan_limit]
         created_at: { type: string, format: date-time }
+    ImportProgress:
+      type: object
+      required: [id, created_at, total_files, uploading_files, processing_files, ready_files, failed_files, total_bytes, uploaded_bytes]
+      properties:
+        id: { type: string, format: uuid }
+        created_at: { type: string, format: date-time }
+        total_files: { type: integer, format: int64, minimum: 0 }
+        uploading_files: { type: integer, format: int64, minimum: 0 }
+        processing_files: { type: integer, format: int64, minimum: 0 }
+        ready_files: { type: integer, format: int64, minimum: 0 }
+        failed_files: { type: integer, format: int64, minimum: 0 }
+        total_bytes: { type: integer, format: int64, minimum: 0 }
+        uploaded_bytes: { type: integer, format: int64, minimum: 0 }
+    ImportFile:
+      type: object
+      required: [relative_path, asset_id, item_id, size_bytes, uploaded_bytes, status]
+      properties:
+        relative_path: { type: string }
+        asset_id: { type: string, format: uuid }
+        item_id: { type: string, format: uuid }
+        size_bytes: { type: integer, format: int64, minimum: 0 }
+        uploaded_bytes: { type: integer, format: int64, minimum: 0 }
+        status: { type: string, enum: [uploading, quarantined, ready, rejected, scan_failed] }
+        scan_failure:
+          type: string
+          enum: [scanner_unavailable, timed_out, invalid_response, storage_read_failed, size_mismatch, scan_limit]
     Extraction:
       type: object
       required: [asset_id, status, metadata, truncated]
@@ -1424,7 +1520,7 @@ components:
         format: { type: string, enum: [image, text, pdf, docx] }
         failure:
           type: string
-          enum: [invalid_document, input_limit, output_limit, storage_unavailable, processor_unavailable, timed_out]
+          enum: [invalid_document, password_required, input_limit, output_limit, storage_unavailable, processor_unavailable, timed_out]
         metadata:
           type: object
           description: Namespaced EXIF, IPTC, and XMP values. Empty for documents.
@@ -1453,7 +1549,7 @@ components:
         status: { type: string, enum: [pending, ready, unsupported, failed] }
         failure:
           type: string
-          enum: [invalid_document, input_limit, output_limit, storage_unavailable, processor_unavailable, timed_out]
+          enum: [invalid_document, password_required, input_limit, output_limit, storage_unavailable, processor_unavailable, timed_out]
         pages_processed:
           type: integer
           minimum: 0

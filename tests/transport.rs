@@ -2337,6 +2337,59 @@ async fn password_protected_docx_reports_a_password_requirement() -> anyhow::Res
 }
 
 #[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database"]
+async fn upgrading_retries_only_previously_unsupported_docx() -> anyhow::Result<()> {
+    let url = isolated_database().await?;
+    let old = sqlx::PgPool::connect(url.as_str()).await?;
+    sqlx::migrate!().run_to(20, &old).await?;
+    let server = TestServer::with_pool(old.clone()).await?;
+    let admin = server.bootstrap().await?;
+    let item: Value = server
+        .create(
+            &admin.token,
+            "docx-upgrade",
+            &note("Existing uploads", "Fixture"),
+        )
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let mut ids = Vec::new();
+    for (name, bytes) in [
+        (
+            "existing.DOCX",
+            include_bytes!("fixtures/password-required.docx").as_slice(),
+        ),
+        ("existing.bin", b"unrecognized".as_slice()),
+    ] {
+        let asset = server
+            .upload(&admin.token, &item["id"], name, bytes)
+            .await?;
+        let TestClamd { scanner, received } = clamd(b"stream: OK\0").await?;
+        assert!(scanner.scan_one(&server.pool, &server.storage).await?);
+        assert_eq!(received.await??, bytes);
+        let id = Uuid::parse_str(asset["id"].as_str().unwrap())?;
+        sqlx::query("UPDATE asset_extractions SET status = 'unsupported' WHERE asset_id = $1")
+            .bind(id)
+            .execute(&old)
+            .await?;
+        ids.push(id);
+    }
+    let upgraded = connect_database(Some(url.as_str())).await?;
+    assert!(extractor()?.run_one(&upgraded, &server.storage).await?);
+    assert!(!extractor()?.run_one(&upgraded, &server.storage).await?);
+    let response = server
+        .get_json(&admin.token, &format!("/v1/assets/{}/extraction", ids[0]))
+        .await?;
+    assert_eq!(response["failure"], "password_required");
+    let other = server
+        .get_json(&admin.token, &format!("/v1/assets/{}/extraction", ids[1]))
+        .await?;
+    assert_eq!(other["status"], "unsupported");
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database, libvips and Tesseract"]
 async fn photo_ocr_is_independent_of_embedded_extraction_and_private() -> anyhow::Result<()> {
     let server = TestServer::start().await?;

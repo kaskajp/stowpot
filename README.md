@@ -167,7 +167,7 @@ The REST and MCP extraction responses retain the namespaced tags in `metadata`. 
 
 Asset extraction accepts up to 128 MiB per image, PDF, or DOCX, subject to the upload and scan limits. DOCX document XML is capped at 8 MiB uncompressed. Embedded metadata output is capped at 64 KiB. Text is capped at 256 KiB and reports `truncated` when it exceeds that limit. The worker timeout defaults to 60 seconds and can be set with `STOWPOT_EXTRACTION_TIMEOUT_SECONDS`.
 
-If a PDF requires a password to open, both extraction and OCR report `failed` with `failure: password_required`. Extraction also reports this status for password-protected Office Open XML DOCX files. Stowpot does not accept document passwords.
+If a PDF requires a password to open, both extraction and OCR report `failed` with `failure: password_required`. Extraction also reports this status for password-protected Office Open XML DOCX files. The upgrade queues a fresh extraction for scanned DOCX files previously marked unsupported. Stowpot does not accept document passwords.
 
 ## Recognize text in images and scanned PDFs
 

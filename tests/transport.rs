@@ -3370,6 +3370,135 @@ async fn scoped_video_grants_expire_and_do_not_revive_after_trash_restore() -> a
 }
 
 #[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database"]
+async fn public_asset_links_require_explicit_publication_and_can_be_revoked() -> anyhow::Result<()>
+{
+    let server = TestServer::start().await?;
+    let admin = server.bootstrap().await?;
+    let reader =
+        credentials::issue_token(&server.pool, admin.user_id, credentials::Scope::Read).await?;
+    let bytes = b"synthetic file bytes";
+    let item: Value = server
+        .create(
+            &admin.token,
+            "public-asset",
+            &note("Public asset", "Fixture"),
+        )
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let asset = server
+        .upload(&admin.token, &item["id"], "fixture.mp4", bytes)
+        .await?;
+    let id = asset["id"].as_str().unwrap();
+    let path = format!("/v1/assets/{id}");
+    let publication = format!("{path}/public-link");
+    let publish = |token: &str| server.request(Method::PUT, &publication, token).send();
+    let anonymous = |href: &str| server.client.get(format!("{}{href}", server.url));
+
+    assert_eq!(
+        publish(&reader.token).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(publish(&admin.token).await?.status(), StatusCode::CONFLICT);
+    let TestClamd { scanner, received } = clamd(b"stream: OK\0").await?;
+    assert!(scanner.scan_one(&server.pool, &server.storage).await?);
+    assert_eq!(received.await??, bytes);
+    assert_eq!(
+        anonymous(&format!("/v1/public/assets/{id}"))
+            .send()
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    let first: Value = publish(&admin.token)
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let href = first["href"].as_str().unwrap();
+    let retry = server
+        .tool(&admin.token, "publish_asset", json!({"id": id}))
+        .await?;
+    assert_eq!(retry["result"]["structuredContent"], first);
+    let response = anonymous(href).header("Range", "bytes=0-8").send().await?;
+    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(response.headers()["content-type"], "video/mp4");
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert_eq!(response.bytes().await?, bytes[..9]);
+    assert_eq!(
+        anonymous(&format!("{path}/content")).send().await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    assert_eq!(
+        server
+            .request(Method::DELETE, &publication, &reader.token)
+            .send()
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let response = server
+        .tool(&admin.token, "unpublish_asset", json!({"id": id}))
+        .await?;
+    assert_ne!(response["result"]["isError"], true);
+    let response = anonymous(href).send().await?;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+
+    let new_link: Value = publish(&admin.token)
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let new_href = new_link["href"].as_str().unwrap();
+    assert_ne!(href, new_href);
+    assert_eq!(
+        anonymous(new_href)
+            .send()
+            .await?
+            .error_for_status()?
+            .bytes()
+            .await?,
+        bytes.as_slice()
+    );
+    server
+        .request(Method::DELETE, &path, &admin.token)
+        .send()
+        .await?
+        .error_for_status()?;
+    server
+        .request(Method::POST, &format!("{path}/restore"), &admin.token)
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(
+        anonymous(new_href).send().await?.status(),
+        StatusCode::NOT_FOUND
+    );
+
+    let audit = server.get_json(&admin.token, "/v1/audit-events").await?;
+    let events = audit["items"].as_array().unwrap();
+    for (action, count) in [("asset_published", 2), ("asset_unpublished", 1)] {
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| {
+                    event["action"] == action
+                        && event["target_id"] == id
+                        && event["actor_id"] == json!(admin.user_id)
+                })
+                .count(),
+            count
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database and FFmpeg"]
 async fn playback_grant_stops_when_a_replacement_becomes_current() -> anyhow::Result<()> {
     let url = isolated_database().await?;
@@ -3396,6 +3525,17 @@ async fn playback_grant_stops_when_a_replacement_becomes_current() -> anyhow::Re
             .send()
     };
     let first: Value = issue_grant(original_id)
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let public_link: Value = server
+        .request(
+            Method::PUT,
+            &format!("/v1/assets/{original_id}/public-link"),
+            &admin.token,
+        )
+        .send()
         .await?
         .error_for_status()?
         .json()
@@ -3439,6 +3579,10 @@ async fn playback_grant_stops_when_a_replacement_becomes_current() -> anyhow::Re
     let expired_grant = play(&first).send().await?;
     assert_eq!(expired_grant.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(expired_grant.headers()["cache-control"], "no-store");
+    assert_eq!(
+        play(&public_link).send().await?.status(),
+        StatusCode::NOT_FOUND
+    );
     assert_eq!(
         issue_grant(original_id).await?.status(),
         StatusCode::CONFLICT

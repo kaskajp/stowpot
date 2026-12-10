@@ -128,6 +128,12 @@ The Compose `workers` profile starts ClamAV and its scan worker. The first start
 
 Retrieve a cleared original with authenticated `GET /v1/assets/{id}/content`. The route serves a download and supports a single HTTP byte range. Asset metadata includes the SHA-256 digest of the bytes the scanner cleared.
 
+## Publish an individual file
+
+An administrator can publish a scanned, current file with `PUT /v1/assets/{id}/public-link` or the MCP tool `publish_asset`. Resolve the returned `href` against your Stowpot base URL. Anyone with that URL can fetch the original without signing in. The URL supports byte ranges and plays MP4 files inline. Publishing the same file again returns the existing link.
+
+Use `DELETE /v1/assets/{id}/public-link` or `unpublish_asset` to make the file private again. The old URL stops serving new requests. Republishing creates a new URL. Trashing the file or replacing it with a new revision also invalidates the link. Restoring a trashed file does not restore its public link. Already downloaded copies remain with their recipients.
+
 ## Generate private thumbnails
 
 A successful scan queues a thumbnail job. Run the thumbnail worker with the same database and storage settings as the API. Compose includes libvips in the image. Native runs require the `vips` executable on PATH or an absolute path in `STOWPOT_VIPS`.

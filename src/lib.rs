@@ -18,6 +18,7 @@ pub mod oauth;
 pub mod ocr;
 mod pagination;
 mod processing;
+mod public_assets;
 pub mod scan;
 pub mod storage;
 pub mod thumbnails;

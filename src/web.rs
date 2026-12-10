@@ -17,6 +17,7 @@ use crate::{
     metrics::{self, HttpMetrics},
     oauth::{self, OAuth},
     pagination::{Page, PageQuery},
+    public_assets::{self, PublicLink},
     storage::{Locations, Storage},
     thumbnails::{self, Thumbnail},
     users::{self, NewUser, User, UserAccess},
@@ -104,6 +105,10 @@ pub fn router_with_options(
             "/v1/assets/{id}/revisions",
             get(list_asset_revisions).post(begin_replacement),
         )
+        .route(
+            "/v1/assets/{id}/public-link",
+            put(publish_asset).delete(unpublish_asset),
+        )
         .route("/v1/assets/{id}/media-grants", post(issue_media_grant))
         .route("/v1/media-grants/{id}", delete(revoke_media_grant))
         .route("/v1/assets/{id}/purge", post(purge_asset))
@@ -144,6 +149,14 @@ pub fn router_with_options(
     let mut app = Router::new()
         .route("/healthz", get(health))
         .route("/openapi.yaml", get(openapi))
+        .merge(
+            Router::new()
+                .route(
+                    "/v1/public/assets/{id}",
+                    get(download_public_asset).options(media_preflight),
+                )
+                .layer(middleware::from_fn(shared_media_response)),
+        )
         .merge(protected);
     if oauth.is_some() {
         app = app
@@ -162,17 +175,17 @@ pub fn router_with_options(
             Router::new()
                 .route(
                     "/v1/media-grants/{token}/content",
-                    get(granted_content).options(grant_preflight),
+                    get(granted_content).options(media_preflight),
                 )
                 .route(
                     "/v1/media-grants/{token}/video/master.m3u8",
-                    get(granted_master).options(grant_preflight),
+                    get(granted_master).options(media_preflight),
                 )
                 .route(
                     "/v1/media-grants/{token}/video/{variant}/{part}",
-                    get(granted_video_part).options(grant_preflight),
+                    get(granted_video_part).options(media_preflight),
                 )
-                .layer(middleware::from_fn(grant_response)),
+                .layer(middleware::from_fn(shared_media_response)),
         );
     }
     app.layer(Extension(MediaGrantsEnabled(media_grants)))
@@ -181,6 +194,50 @@ pub fn router_with_options(
         .layer(middleware::from_fn(trace_request))
         .layer(Extension(HttpMetrics::default()))
         .with_state(pool)
+}
+
+async fn publish_asset(
+    State(pool): State<PgPool>,
+    Extension(principal): Extension<Principal>,
+    path: Result<Path<AssetId>, axum::extract::rejection::PathRejection>,
+) -> Result<Json<PublicLink>, Error> {
+    let Path(id) = path.map_err(|_| Error::Invalid("invalid asset ID"))?;
+    public_assets::publish(&pool, principal, id).await.map(Json)
+}
+
+async fn unpublish_asset(
+    State(pool): State<PgPool>,
+    Extension(principal): Extension<Principal>,
+    path: Result<Path<AssetId>, axum::extract::rejection::PathRejection>,
+) -> Result<StatusCode, Error> {
+    let Path(id) = path.map_err(|_| Error::Invalid("invalid asset ID"))?;
+    public_assets::unpublish(&pool, principal, id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn download_public_asset(
+    State(pool): State<PgPool>,
+    Extension(storage): Extension<Storage>,
+    path: Result<Path<Uuid>, axum::extract::rejection::PathRejection>,
+    headers: HeaderMap,
+) -> Result<Response, Error> {
+    let Path(id) = path.map_err(|_| Error::AssetNotFound)?;
+    let asset = public_assets::resolve(&pool, id).await?;
+    let mp4 = std::path::Path::new(&asset.filename)
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("mp4"));
+    let mut response = download::serve(&storage, asset, headers).await?;
+    if mp4 {
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("video/mp4"),
+        );
+        response.headers_mut().insert(
+            header::CONTENT_DISPOSITION,
+            header::HeaderValue::from_static("inline"),
+        );
+    }
+    Ok(response)
 }
 
 async fn issue_media_grant(
@@ -247,11 +304,11 @@ async fn revoke_media_grant(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn grant_preflight() -> StatusCode {
+async fn media_preflight() -> StatusCode {
     StatusCode::NO_CONTENT
 }
 
-async fn grant_response(request: Request, next: Next) -> Response {
+async fn shared_media_response(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
     for (name, value) in [
         (header::CACHE_CONTROL, "no-store"),

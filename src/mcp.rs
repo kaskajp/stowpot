@@ -11,6 +11,7 @@ use crate::{
     items,
     lifecycle::{self, Archive, TrashedAsset},
     pagination::{Page, PageQuery},
+    public_assets::{self, PublicLink},
     storage::{Locations, Storage},
     thumbnails::{self, Thumbnail},
     video::{self, Video},
@@ -162,6 +163,53 @@ impl CmsTools {
             media_grants,
             tool_router: Self::tool_router(),
         }
+    }
+
+    #[tool(
+        description = "Publish the current scanned file to a permanent URL accessible without authentication. Requires administrator access.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = true
+        )
+    )]
+    async fn publish_asset(
+        &self,
+        Parameters(input): Parameters<AssetInputId>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<Json<PublicLink>, CallToolResult> {
+        public_assets::publish(
+            &self.pool,
+            principal(&context).map_err(tool_error)?,
+            input.id,
+        )
+        .await
+        .map(Json)
+        .map_err(tool_error)
+    }
+
+    #[tool(
+        description = "Make an asset private again and invalidate its public link. Requires administrator access.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = false,
+            idempotent_hint = true
+        )
+    )]
+    async fn unpublish_asset(
+        &self,
+        Parameters(input): Parameters<AssetInputId>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, CallToolResult> {
+        public_assets::unpublish(
+            &self.pool,
+            principal(&context).map_err(tool_error)?,
+            input.id,
+        )
+        .await
+        .map_err(tool_error)?;
+        Ok(CallToolResult::success(Vec::new()))
     }
 
     #[tool(

@@ -439,6 +439,77 @@ paths:
         '403': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
         '409': { $ref: '#/components/responses/Error' }
+  /v1/assets/{id}/public-link:
+    parameters:
+      - { $ref: '#/components/parameters/ResourceId' }
+    put:
+      operationId: publishAsset
+      summary: Publish a scanned current asset to a permanent public URL
+      description: Requires administrator access. Repeating publication returns the existing URL.
+      responses:
+        '200':
+          description: The public path, relative to the Stowpot origin.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [href]
+                properties:
+                  href: { type: string, format: uri-reference }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+    delete:
+      operationId: unpublishAsset
+      summary: Invalidate the public URL and make the asset private again
+      description: Requires administrator access. Republishing the asset creates a new URL.
+      responses:
+        '204':
+          description: The asset has no active public URL.
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+  /v1/public/assets/{id}:
+    parameters:
+      - { $ref: '#/components/parameters/ResourceId' }
+    get:
+      operationId: downloadPublicAsset
+      summary: Fetch the exact revision associated with an active public link
+      description: Use the public UUID returned at publication. Responses use Cache-Control no-store.
+      security: []
+      parameters:
+        - in: header
+          name: Range
+          schema: { type: string, example: 'bytes=0-65535' }
+      responses:
+        '200':
+          description: The original bytes. MP4 files are served inline.
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+            video/mp4:
+              schema: { type: string, format: binary }
+        '206':
+          description: The requested byte range.
+          headers:
+            Content-Range:
+              schema: { type: string }
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+            video/mp4:
+              schema: { type: string, format: binary }
+        '404': { $ref: '#/components/responses/Error' }
+        '416': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+    options:
+      operationId: publicAssetPreflight
+      summary: Check cross-origin access to a public file
+      security: []
+      responses:
+        '204': { description: 'Cross-origin GET, HEAD and range requests are supported.' }
   /v1/assets/{id}/media-grants:
     parameters:
       - { $ref: '#/components/parameters/ResourceId' }

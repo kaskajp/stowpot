@@ -76,6 +76,8 @@ Open a result with `get_item` using its `id`. When creating typed content, set `
 | `trash_asset` | `id` | Write. Moves all revisions into trash and removes them from ordinary reads and search. |
 | `restore_asset` | `id` | Write. Restores a trashed file before its purge deadline. |
 | `list_trash` | Optional `cursor`, `limit` | Write. Lists trashed files and deadlines. |
+| `publish_asset` | `id` | Admin. Returns a permanent public path to the current scanned file. Resolve the path against the Stowpot base URL. |
+| `unpublish_asset` | `id` | Admin. Invalidates the public link. Republishing creates a new URL. |
 | `issue_media_grant` | `asset_id`, `grant` with `kind` and optional `ttl_seconds` | Admin. Returns a temporary URL for `thumbnail`, `audio`, or `video` when grants are enabled. Treat the URL as a credential. |
 | `revoke_media_grant` | `id` | Admin. Revokes the grant. |
 

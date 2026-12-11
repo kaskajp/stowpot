@@ -1,0 +1,19 @@
+[package]
+name = "stowpot-client"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+description = "Async Rust client for the Stowpot REST API"
+license = "AGPL-3.0-only"
+homepage = "https://stowpot.com"
+readme = "README.md"
+
+[dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+uuid = { version = "1", features = ["serde"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt"] }

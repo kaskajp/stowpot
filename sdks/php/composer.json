@@ -1,0 +1,8 @@
+{
+  "name": "stowpot/client",
+  "description": "PHP client for the Stowpot REST API",
+  "type": "library",
+  "license": "AGPL-3.0-only",
+  "require": { "php": ">=8.2", "ext-curl": "*", "ext-json": "*" },
+  "autoload": { "psr-4": { "Stowpot\\": "src/" } }
+}

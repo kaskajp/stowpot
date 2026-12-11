@@ -72,10 +72,10 @@ Browse the [REST contract](docs/openapi.yaml), also served as `/openapi.yaml`, a
 
 ## SDKs and starters
 
-The [JavaScript SDK with TypeScript declarations](sdks/javascript) and the [Python SDK](sdks/python) share the REST API for items, content types, pagination, revisions, and scoped access. The [Node blog starter](examples/blog) uses the JavaScript SDK to serve posts from Stowpot.
+The [TypeScript](sdks/typescript), [Python](sdks/python), [PHP](sdks/php), [Rust](sdks/rust), and [Ruby](sdks/ruby) SDKs share the REST API for items, content types, pagination, revisions, and scoped access. Ruby clients can use the SDK from Rails through Bundler. The [Node blog starter](examples/blog) uses the TypeScript npm package to serve posts from Stowpot.
 
-To rebuild the website downloads from this checkout, run `python3 sdks/package_downloads.py ../stowpot-website/public/downloads`.
-Run `python3 sdks/test_contract.py` to check that both SDKs send the same item requests and report API errors consistently.
+Build the local blog preview with `npm --prefix sdks/typescript ci` followed by `python3 examples/blog/package.py --local-sdk ../stowpot-website/public/downloads/stowpot-blog-starter.zip`. For a release archive that installs the dependency from npm, omit `--local-sdk`.
+Build the local TypeScript package with `npm --prefix sdks/typescript run build`, then run `python3 sdks/test_contract.py` to check request and error parity across the five SDKs. The contract check uses the installed Node.js, Python, PHP, Ruby, and Rust runtimes.
 
 ## Create and apply a content type
 

@@ -5,5 +5,5 @@
   "type": "module",
   "engines": { "node": ">=20" },
   "scripts": { "start": "node server.js" },
-  "dependencies": { "@stowpot/client": "file:../../sdks/javascript" }
+  "dependencies": { "@stowpot/client": "0.1.0" }
 }

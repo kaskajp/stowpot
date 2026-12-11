@@ -13,7 +13,7 @@ sys.path.insert(0, str(SDK_ROOT / "python"))
 from stowpot import Stowpot, StowpotError
 
 ITEM_ID = "00000000-0000-4000-8000-000000000001"
-ITEM = {"title": "Desk lamp", "content": {"format": "markdown", "value": "In the study"}}
+ITEM = {"title": "Desk lamp", "content": {"format": "markdown", "value": "In the study"}, "tags": []}
 EXPECTED = [
     ("GET", "/v1/items", {"q": ["desk lamp"], "archived": ["false"], "limit": ["5"]}, None, None),
     ("POST", "/v1/items", {}, "lamp-1", ITEM),
@@ -35,7 +35,10 @@ class Fixture(BaseHTTPRequestHandler):
         elif self.command == "GET":
             status, response = 200, {"items": [], "next_cursor": None}
         else:
-            status, response = 201, {"id": ITEM_ID, "revision": 1, **ITEM}
+            status, response = 201, {
+                "id": ITEM_ID, "revision": 1, **ITEM,
+                "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+            }
         data = json.dumps(response).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
@@ -52,7 +55,7 @@ class Fixture(BaseHTTPRequestHandler):
 
 
 class SDKContractTest(unittest.TestCase):
-    def test_javascript_and_python_use_the_same_content_contract(self):
+    def test_all_five_sdks_use_the_same_content_contract(self):
         with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
             server.requests = []
             server.authorization = []
@@ -69,7 +72,7 @@ class SDKContractTest(unittest.TestCase):
                 subprocess.run([
                     "node", "--input-type=module", "-e", """
 import assert from "node:assert/strict";
-import { Stowpot, StowpotError } from "./javascript/src/index.js";
+import { Stowpot, StowpotError } from "./typescript/dist/index.js";
 const [origin, id, encoded] = process.argv.slice(1);
 const item = JSON.parse(encoded);
 const client = new Stowpot({ baseUrl: origin, token: "fixture" });
@@ -79,11 +82,46 @@ await assert.rejects(() => client.reviseItem(id, 1, item),
   error => error instanceof StowpotError && error.status === 409 && error.code === "conflict");
 """, origin, ITEM_ID, json.dumps(ITEM)
                 ], cwd=SDK_ROOT, check=True, timeout=15)
+                subprocess.run([
+                    "php", "-r", r"""
+require "php/src/StowpotError.php";
+require "php/src/Client.php";
+$client = new Stowpot\Client($argv[1], "fixture");
+$item = json_decode($argv[3], true, flags: JSON_THROW_ON_ERROR);
+$client->listItems(limit: 5, q: "desk lamp", archived: false);
+if ($client->createItem($item, idempotencyKey: "lamp-1")["id"] !== $argv[2]) exit(1);
+try {
+    $client->reviseItem($argv[2], 1, $item);
+    exit(1);
+} catch (Stowpot\StowpotError $error) {
+    if ($error->status !== 409 || $error->apiCode !== "conflict") exit(1);
+}
+""", origin, ITEM_ID, json.dumps(ITEM)
+                ], cwd=SDK_ROOT, check=True, timeout=15)
+                subprocess.run([
+                    "ruby", "-I", "ruby/lib", "-r", "stowpot", "-e", """
+origin, id, encoded = ARGV
+item = JSON.parse(encoded)
+client = Stowpot::Client.new(base_url: origin, token: "fixture")
+client.list_items(q: "desk lamp", limit: 5, archived: false)
+abort unless client.create_item(item, idempotency_key: "lamp-1").fetch("id") == id
+begin
+  client.revise_item(id, 1, item)
+  abort
+rescue Stowpot::Error => error
+  abort unless error.status == 409 && error.code == "conflict"
+end
+""", origin, ITEM_ID, json.dumps(ITEM)
+                ], cwd=SDK_ROOT, check=True, timeout=15)
+                subprocess.run([
+                    "cargo", "run", "--quiet", "--locked", "--manifest-path", "rust/Cargo.toml",
+                    "--example", "contract", "--", origin, ITEM_ID,
+                ], cwd=SDK_ROOT, check=True, timeout=180)
             finally:
                 server.shutdown()
                 worker.join()
-            self.assertEqual(server.requests, EXPECTED * 2)
-            self.assertEqual(server.authorization, ["Bearer fixture"] * 6)
+            self.assertEqual(server.requests, EXPECTED * 5)
+            self.assertEqual(server.authorization, ["Bearer fixture"] * 15)
 
 
 if __name__ == "__main__":

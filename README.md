@@ -70,6 +70,13 @@ curl -fsS -G http://127.0.0.1:8080/v1/items \
 
 Browse the [REST contract](docs/openapi.yaml), also served as `/openapi.yaml`, and the [MCP tool reference](docs/mcp-tools.md). The Streamable HTTP endpoint is `/mcp`, with the same bearer token. Clients can discover the current tool schemas through `tools/list`. New resource IDs are UUIDv7 strings in JSON and distinct ID types in Rust.
 
+## SDKs and starters
+
+The [JavaScript SDK with TypeScript declarations](sdks/javascript) and the [Python SDK](sdks/python) share the REST API for items, content types, pagination, revisions, and scoped access. The [Node blog starter](examples/blog) uses the JavaScript SDK to serve posts from Stowpot.
+
+To rebuild the website downloads from this checkout, run `python3 sdks/package_downloads.py ../stowpot-website/public/downloads`.
+Run `python3 sdks/test_contract.py` to check that both SDKs send the same item requests and report API errors consistently.
+
 ## Create and apply a content type
 
 Use `POST /v1/content-types` or MCP `create_content_type` with a credential allowed to manage types. A Room type can define a required text field with `{"name":"Room","fields":[{"key":"name","type":"text","required":true}]}`.

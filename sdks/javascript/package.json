@@ -1,0 +1,10 @@
+{
+  "name": "@stowpot/client",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "JavaScript and TypeScript client for the Stowpot REST API",
+  "license": "AGPL-3.0-only",
+  "engines": { "node": ">=20" },
+  "exports": { ".": { "types": "./src/index.d.ts", "import": "./src/index.js" } },
+  "files": ["src", "README.md"]
+}

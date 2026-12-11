@@ -76,6 +76,8 @@ The [TypeScript](sdks/typescript), [Python](sdks/python), [PHP](sdks/php), [Rust
 
 Install the [Go SDK](sdks/go) with `go get github.com/kaskajp/stowpot/sdks/go`. The module includes a Markdown import example.
 
+The [Swift SDK](sdks/swift) includes a [Vapor blog starter](examples/vapor-blog) that works with the same Blog Post and Blog Draft content types.
+
 Build the blog starter with `python3 examples/blog/package.py ../stowpot-website/public/downloads/stowpot-blog-starter.zip`. The starter installs the TypeScript SDK from npm.
 Build the local TypeScript package with `npm --prefix sdks/typescript run build`, then run `python3 sdks/test_contract.py` to check request and error parity across the SDKs. The contract check uses Node.js, Python, PHP, Ruby, Rust, and Go. When the .NET and JVM source directories are present, it checks those clients with .NET and Maven as well.
 

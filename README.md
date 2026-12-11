@@ -74,6 +74,8 @@ Browse the [REST contract](docs/openapi.yaml), also served as `/openapi.yaml`, a
 
 The [TypeScript](sdks/typescript), [Python](sdks/python), [PHP](sdks/php), [Rust](sdks/rust), and [Ruby](sdks/ruby) SDKs share the REST API for items, content types, pagination, revisions, and scoped access. Ruby clients can use the SDK from Rails through Bundler. The [Node blog starter](examples/blog) uses the TypeScript npm package to serve posts from Stowpot.
 
+The [Swift SDK](sdks/swift) includes a [Vapor blog starter](examples/vapor-blog) that works with the same Blog Post and Blog Draft content types.
+
 Build the blog starter with `python3 examples/blog/package.py ../stowpot-website/public/downloads/stowpot-blog-starter.zip`. The starter installs the TypeScript SDK from npm.
 Build the local TypeScript package with `npm --prefix sdks/typescript run build`, then run `python3 sdks/test_contract.py` to check request and error parity across the five SDKs. The contract check uses the installed Node.js, Python, PHP, Ruby, and Rust runtimes.
 

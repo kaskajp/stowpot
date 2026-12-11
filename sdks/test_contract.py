@@ -55,13 +55,14 @@ class Fixture(BaseHTTPRequestHandler):
 
 
 class SDKContractTest(unittest.TestCase):
-    def test_all_five_sdks_use_the_same_content_contract(self):
+    def test_sdks_use_the_same_content_contract(self):
         with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
             server.requests = []
             server.authorization = []
             worker = Thread(target=server.serve_forever)
             worker.start()
             origin = f"http://127.0.0.1:{server.server_port}"
+            clients = 6
             try:
                 client = Stowpot(base_url=origin, token="fixture")
                 client.list_items(q="desk lamp", archived=False, limit=5)
@@ -117,11 +118,26 @@ end
                     "cargo", "run", "--quiet", "--locked", "--manifest-path", "rust/Cargo.toml",
                     "--example", "contract", "--", origin, ITEM_ID,
                 ], cwd=SDK_ROOT, check=True, timeout=180)
+                subprocess.run([
+                    "go", "run", "./internal/contract", origin, ITEM_ID,
+                ], cwd=SDK_ROOT / "go", check=True, timeout=60)
+                if (SDK_ROOT / "dotnet").is_dir():
+                    subprocess.run([
+                        "dotnet", "run", "--project", "internal/Contract", "--", origin, ITEM_ID,
+                    ], cwd=SDK_ROOT / "dotnet", check=True, timeout=120)
+                    clients += 1
+                if (SDK_ROOT / "java").is_dir():
+                    subprocess.run([
+                        "mvn", "-q", "-B", "test-compile", "org.codehaus.mojo:exec-maven-plugin:3.6.2:java",
+                        "-Dexec.classpathScope=test", "-Dexec.mainClass=com.stowpot.sdk.SdkContract",
+                        f"-Dexec.args={origin} {ITEM_ID}",
+                    ], cwd=SDK_ROOT / "java", check=True, timeout=180)
+                    clients += 1
             finally:
                 server.shutdown()
                 worker.join()
-            self.assertEqual(server.requests, EXPECTED * 5)
-            self.assertEqual(server.authorization, ["Bearer fixture"] * 15)
+            self.assertEqual(server.requests, EXPECTED * clients)
+            self.assertEqual(server.authorization, ["Bearer fixture"] * len(EXPECTED) * clients)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 # Stowpot Python SDK
 
-Use Python 3.10 or later. After the PyPI release, install it with `pip install stowpot`. For a checkout preview, use `pip install /path/to/sdks/python`.
+Use Python 3.10 or later. Install the SDK from PyPI with `pip install stowpot`.
 
 ```python
 import os

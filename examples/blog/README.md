@@ -13,4 +13,4 @@ Set these variables on your Node host.
 | `BLOG_DESCRIPTION` | Optional one-line description |
 | `PORT` | Optional port, default 3000 |
 
-The starter uses the host's normal Node install and start commands, `npm install` and `npm start`. Before the SDK's registry release, use the local preview archive, which includes the npm package tarball.
+The starter uses the host's normal Node install and start commands, `npm install` and `npm start`. npm installs the Stowpot TypeScript SDK as a dependency.

@@ -2,7 +2,7 @@
 
 The npm package compiles TypeScript source for Node.js 20 and later, with declarations from the same build. Keep scoped credentials on the server.
 
-After the registry release, install the package with:
+Install the package from npm.
 
 ```sh
 npm install @stowpot/client

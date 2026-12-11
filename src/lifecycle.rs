@@ -328,6 +328,8 @@ pub async fn purge_one(pool: &PgPool, storage: &Storage) -> anyhow::Result<bool>
                    UNION ALL
                    SELECT 1 FROM asset_ocr o WHERE (o.workspace_id, o.asset_id) = (a.workspace_id, a.id) AND o.lease_until > now()
                    UNION ALL
+                   SELECT 1 FROM asset_image_enrichment e WHERE (e.workspace_id, e.asset_id) = (a.workspace_id, a.id) AND e.lease_until > now()
+                   UNION ALL
                    SELECT 1 FROM asset_audio s WHERE (s.workspace_id, s.asset_id) = (a.workspace_id, a.id) AND s.lease_until > now()
                    UNION ALL
                    SELECT 1 FROM asset_video v WHERE (v.workspace_id, v.asset_id) = (a.workspace_id, a.id) AND v.lease_until > now()

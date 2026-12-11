@@ -429,12 +429,25 @@ pub(crate) async fn read(
     if record.thumbnail.status != Status::Ready {
         return Err(Error::Conflict("asset thumbnail is not ready"));
     }
-    let size = record
-        .thumbnail
-        .size_bytes
+    read_preview(
+        storage,
+        &record.storage_location,
+        asset,
+        record.thumbnail.size_bytes,
+    )
+    .await
+}
+
+pub(crate) async fn read_preview(
+    storage: &Storage,
+    location: &str,
+    asset: AssetId,
+    size_bytes: Option<i64>,
+) -> Result<Vec<u8>, Error> {
+    let size = size_bytes
         .filter(|&size| (1..=MAX_OUTPUT_BYTES as i64).contains(&size))
         .ok_or(Error::StorageInconsistent)? as u64;
-    let directory = storage.directory(&record.storage_location)?;
+    let directory = storage.directory(location)?;
     let file = File::open(Storage::thumbnail_path(directory, asset)).await?;
     let mut data = Vec::with_capacity(size as usize);
     file.take(size + 1).read_to_end(&mut data).await?;

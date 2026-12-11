@@ -184,6 +184,22 @@ OCR accepts JPEG, PNG, WebP, and PDF inputs up to 128 MiB. Images are limited to
 
 Use authenticated `GET /v1/assets/{id}/extraction` or MCP `get_asset_extraction` for status and metadata. Set `include_text=true` to retrieve extracted document text and the recognized text in `ocr.text`. `GET /v1/items?q=...` and MCP `list_items` search current item content, cleared filenames, embedded metadata, document text, and OCR text. Each source is matched independently. Results appear once per item and retain the same cursor ordering and content-type filters.
 
+## Enrich images with a local model
+
+Image enrichment is opt-in. Start a private [Ollama instance with cloud features disabled](https://docs.ollama.com/faq#how-do-i-disable-ollama-s-cloud-features) and install a tagged vision model that supports structured outputs. Run Ollama in the same network namespace as the worker, with `OLLAMA_NO_CLOUD=1` and `OLLAMA_NUM_PARALLEL=1`. The worker connects only to IPv4 loopback, checks Ollama's cloud status, and uses an installed model.
+
+```sh
+cargo run --locked -- enrich-images --model qwen3.6:35b-a3b
+```
+
+Choose a model that fits the worker host. Use the same database and storage settings as the other workers. Set `STOWPOT_OLLAMA_PORT` when Ollama uses a different port, or add `--once` to process at most one job. Compose does not start the enrichment worker by default.
+
+The worker sends the metadata-stripped JPEG thumbnail to Ollama. Already-generated thumbnails for current assets are queued on upgrade. Each database leases one enrichment job at a time and the worker requests two CPU inference threads. For shared hosts, size the model and limit its service resources to preserve capacity for the API, imports, and media workers. The timeout defaults to 120 seconds and can be set with `STOWPOT_IMAGE_ENRICHMENT_TIMEOUT_SECONDS`.
+
+Read status, tags, category suggestions, description, and model digest at `GET /v1/assets/{id}/image-enrichment`. A write credential can review or correct these values using `PUT`, remove them using `DELETE`, or requeue a failed job for a current revision using `POST /v1/assets/{id}/image-enrichment/retry`. REST and MCP item search include suggestions from current revisions as a separate source. Item tags, content types, and embedded metadata are preserved.
+
+Before enabling on a deployment by default, evaluate a representative set of its images. Record the model digest, original and reviewed suggestions, and which original tags and descriptions reviewers accepted unchanged. Run the same labeled queries before and after enrichment and compare the fraction of relevant images returned. Keep the worker opt-in until those results meet the deployment's needs.
+
 ## Play private audio
 
 The audio worker creates an AAC-LC M4A playback copy after scan clearance. It preserves mono and downmixes multichannel sources to stereo. Supported inputs include WAV, FLAC, MP3, ADTS AAC, Ogg audio, and audio-only MP4, Matroska, and WebM files. The copy has a front-loaded MP4 index for progressive playback and seeking. The original remains available through the authenticated download route.

@@ -1,3 +1,6 @@
+#[path = "transport/image_enrichment.rs"]
+mod image_enrichment;
+
 use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::{Client, Method, Response, StatusCode};
 use serde_json::{Value, json};

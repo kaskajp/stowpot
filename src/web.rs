@@ -11,6 +11,7 @@ use crate::{
     ids::{
         AssetId, AuditEventId, ContentTypeId, ItemId, MediaGrantId, TokenId, UserId, VideoVariantId,
     },
+    image_enrichment::{self, Enrichment, Suggestions},
     imports::{self, ImportFile, ImportFileInput, ImportSummary},
     items::{self, CreateOutcome, Item, ItemInput, ItemPage, ListInput},
     lifecycle::{self, Archive, AuditEvent, Retention, TrashedAsset},
@@ -128,6 +129,16 @@ pub fn router_with_options(
             get(read_video_part),
         )
         .route("/v1/assets/{id}/extraction", get(get_extraction))
+        .route(
+            "/v1/assets/{id}/image-enrichment",
+            get(get_image_enrichment)
+                .put(review_image_enrichment)
+                .delete(remove_image_enrichment),
+        )
+        .route(
+            "/v1/assets/{id}/image-enrichment/retry",
+            post(retry_image_enrichment),
+        )
         .route("/v1/assets/{id}/thumbnail", get(get_thumbnail))
         .route("/v1/assets/{id}/thumbnail/content", get(read_thumbnail))
         .route("/v1/assets/{id}/scan-retry", post(retry_asset_scan))
@@ -745,6 +756,49 @@ async fn get_extraction(
     let Path(id) = path.map_err(|_| Error::Invalid("invalid asset ID"))?;
     let Query(query) = query.map_err(|_| Error::Invalid("invalid extraction query"))?;
     extraction::get(&pool, principal, id, query.include_text)
+        .await
+        .map(Json)
+}
+
+async fn get_image_enrichment(
+    State(pool): State<PgPool>,
+    Extension(principal): Extension<Principal>,
+    path: Result<Path<AssetId>, axum::extract::rejection::PathRejection>,
+) -> Result<Json<Enrichment>, Error> {
+    let Path(id) = path.map_err(|_| Error::Invalid("invalid asset ID"))?;
+    image_enrichment::get(&pool, principal, id).await.map(Json)
+}
+
+async fn review_image_enrichment(
+    State(pool): State<PgPool>,
+    Extension(principal): Extension<Principal>,
+    path: Result<Path<AssetId>, axum::extract::rejection::PathRejection>,
+    body: Result<Json<Suggestions>, JsonRejection>,
+) -> Result<Json<Enrichment>, Error> {
+    let Path(id) = path.map_err(|_| Error::Invalid("invalid asset ID"))?;
+    let Json(suggestions) = body.map_err(json_error)?;
+    image_enrichment::review(&pool, principal, id, suggestions)
+        .await
+        .map(Json)
+}
+
+async fn remove_image_enrichment(
+    State(pool): State<PgPool>,
+    Extension(principal): Extension<Principal>,
+    path: Result<Path<AssetId>, axum::extract::rejection::PathRejection>,
+) -> Result<StatusCode, Error> {
+    let Path(id) = path.map_err(|_| Error::Invalid("invalid asset ID"))?;
+    image_enrichment::remove(&pool, principal, id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn retry_image_enrichment(
+    State(pool): State<PgPool>,
+    Extension(principal): Extension<Principal>,
+    path: Result<Path<AssetId>, axum::extract::rejection::PathRejection>,
+) -> Result<Json<Enrichment>, Error> {
+    let Path(id) = path.map_err(|_| Error::Invalid("invalid asset ID"))?;
+    image_enrichment::retry(&pool, principal, id)
         .await
         .map(Json)
 }

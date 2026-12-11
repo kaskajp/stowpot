@@ -54,6 +54,7 @@ id!(ContentTypeId);
 id!(AssetId);
 id!(ScanClaimId);
 id!(ThumbnailClaimId);
+id!(ImageEnrichmentClaimId);
 id!(ExtractionClaimId);
 id!(OcrClaimId);
 id!(AudioClaimId);

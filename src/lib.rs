@@ -9,6 +9,7 @@ pub mod extraction;
 mod grants;
 mod idempotency;
 pub mod ids;
+pub mod image_enrichment;
 mod imports;
 mod items;
 pub mod lifecycle;

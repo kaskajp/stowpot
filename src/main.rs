@@ -6,6 +6,7 @@ use stowpot::{
     connect_database, credentials,
     extraction::Extractor,
     ids::{TokenId, UserId},
+    image_enrichment::ImageEnrichmentWorker,
     lifecycle,
     oauth::OAuth,
     ocr::{OcrConfig, OcrWorker},
@@ -57,6 +58,21 @@ enum Command {
         #[arg(long, env = "STOWPOT_VIPS", default_value = "vips")]
         vips: PathBuf,
         #[arg(long, env = "STOWPOT_THUMBNAIL_TIMEOUT_SECONDS", default_value_t = 60)]
+        timeout_seconds: u64,
+        #[arg(long)]
+        once: bool,
+    },
+    /// Generate search suggestions with a local Ollama vision model.
+    EnrichImages {
+        #[arg(long, env = "STOWPOT_IMAGE_ENRICHMENT_MODEL")]
+        model: String,
+        #[arg(long, env = "STOWPOT_OLLAMA_PORT", default_value_t = 11434)]
+        ollama_port: u16,
+        #[arg(
+            long,
+            env = "STOWPOT_IMAGE_ENRICHMENT_TIMEOUT_SECONDS",
+            default_value_t = 120
+        )]
         timeout_seconds: u64,
         #[arg(long)]
         once: bool,
@@ -137,6 +153,7 @@ async fn main() -> anyhow::Result<()> {
             | Command::Purge { once: false }
             | Command::Scan { once: false, .. }
             | Command::Thumbnail { once: false, .. }
+            | Command::EnrichImages { once: false, .. }
             | Command::Extract { once: false, .. }
             | Command::Ocr { once: false, .. }
             | Command::Audio { once: false, .. }
@@ -226,6 +243,29 @@ async fn main() -> anyhow::Result<()> {
                 tracing::info!(claimed, "thumbnail command complete");
             } else {
                 tracing::info!("thumbnail worker started");
+                tokio::select! {
+                    result = worker.run(&pool, &storage) => result?,
+                    _ = shutdown() => {},
+                }
+            }
+        }
+        Command::EnrichImages {
+            model,
+            ollama_port,
+            timeout_seconds,
+            once,
+        } => {
+            let storage = Storage::from_env()?;
+            let worker = ImageEnrichmentWorker::new(
+                model,
+                ollama_port,
+                Duration::from_secs(timeout_seconds),
+            )?;
+            if once {
+                let claimed = worker.run_one(&pool, &storage).await?;
+                tracing::info!(claimed, "image enrichment command complete");
+            } else {
+                tracing::info!("image enrichment worker started");
                 tokio::select! {
                     result = worker.run(&pool, &storage) => result?,
                     _ = shutdown() => {},

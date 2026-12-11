@@ -90,8 +90,9 @@ paths:
           name: q
           description: >
             Web-style full-text search across current item titles, tags and content,
-            cleared attachment filenames, embedded metadata values, extracted document text, and OCR text.
-            The full query is evaluated against each item revision, filename, extraction record, or OCR result independently.
+            cleared attachment filenames, embedded metadata values, extracted document text, OCR text,
+            and image enrichment suggestions for current attachment revisions.
+            The full query is evaluated against each source independently.
             Each matching item appears once.
           schema: { type: string, maxLength: 512 }
         - in: query
@@ -928,6 +929,72 @@ paths:
         '401': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
         '409': { $ref: '#/components/responses/Error' }
+  /v1/assets/{id}/image-enrichment:
+    parameters:
+      - { $ref: '#/components/parameters/ResourceId' }
+    get:
+      operationId: getImageEnrichment
+      summary: Read image enrichment status and suggestions for an asset revision
+      responses:
+        '200':
+          description: The job status, model provenance, and suggestions when ready.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ImageEnrichment' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+    put:
+      operationId: reviewImageEnrichment
+      summary: Review or correct the complete set of suggestions
+      description: Requires write scope. Send the unchanged suggestions to mark them reviewed.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ImageSuggestions' }
+      responses:
+        '200':
+          description: The reviewed values and original model provenance.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ImageEnrichment' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+    delete:
+      operationId: removeImageEnrichment
+      summary: Permanently remove suggestions for this revision from reads and search
+      description: Requires write scope.
+      responses:
+        '204':
+          description: Suggestions have been removed.
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /v1/assets/{id}/image-enrichment/retry:
+    parameters:
+      - { $ref: '#/components/parameters/ResourceId' }
+    post:
+      operationId: retryImageEnrichment
+      summary: Requeue a failed image enrichment job for a current asset revision
+      description: Requires write scope.
+      responses:
+        '200':
+          description: The job is pending.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ImageEnrichment' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
   /v1/assets/{id}/thumbnail:
     parameters:
       - { $ref: '#/components/parameters/ResourceId' }
@@ -1511,6 +1578,35 @@ components:
         scan_failure:
           type: string
           enum: [scanner_unavailable, timed_out, invalid_response, storage_read_failed, size_mismatch, scan_limit]
+    ImageSuggestions:
+      type: object
+      additionalProperties: false
+      required: [tags, categories, description]
+      properties:
+        tags:
+          type: array
+          maxItems: 16
+          items: { type: string, minLength: 1, maxLength: 64 }
+        categories:
+          type: array
+          maxItems: 8
+          items: { type: string, minLength: 1, maxLength: 64 }
+        description: { type: string, minLength: 1, maxLength: 500 }
+    ImageEnrichment:
+      type: object
+      required: [asset_id, status, failure, model, model_digest, reviewed, suggestions]
+      properties:
+        asset_id: { type: string, format: uuid }
+        status: { type: string, enum: [pending, ready, failed, removed] }
+        failure:
+          enum: [null, storage_unavailable, model_unavailable, model_not_local, invalid_output, timed_out, interrupted]
+        model: { type: [string, 'null'] }
+        model_digest: { type: [string, 'null'], pattern: '^sha256:[0-9a-f]{64}$' }
+        reviewed: { type: boolean }
+        suggestions:
+          oneOf:
+            - { $ref: '#/components/schemas/ImageSuggestions' }
+            - { type: 'null' }
     Extraction:
       type: object
       required: [asset_id, status, metadata, truncated]

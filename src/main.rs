@@ -159,7 +159,9 @@ async fn main() -> anyhow::Result<()> {
             | Command::Audio { once: false, .. }
             | Command::Video { once: false, .. }
     );
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    // Stateless MCP starts and stops a service for every request.
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("info,rmcp::service=warn"));
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(move || -> Box<dyn Write> {

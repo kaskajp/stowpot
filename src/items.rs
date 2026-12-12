@@ -244,12 +244,18 @@ pub(crate) async fn list(
                                       (i.workspace_id, i.id, i.current_revision)
              WHERE i.workspace_id = ",
         );
+        // PostgreSQL can scan past earlier pages on the unbounded side of a merge join.
         query
             .push_bind(principal.workspace_id)
             .push(" AND i.id < ")
             .push_bind(before)
-            .push(" AND (i.archived_at IS NOT NULL) = ")
-            .push_bind(input.archived);
+            .push(" AND r.item_id < ")
+            .push_bind(before)
+            .push(if input.archived {
+                " AND i.archived_at IS NOT NULL"
+            } else {
+                " AND i.archived_at IS NULL"
+            });
         if let Some(content_type_id) = input.content_type_id {
             query
                 .push(" AND r.content_type_id = ")

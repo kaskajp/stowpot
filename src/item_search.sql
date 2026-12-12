@@ -1,5 +1,5 @@
 WITH page AS (
-    SELECT DISTINCT d.item_id
+    SELECT DISTINCT ON (d.item_id) i.id, i.current_revision, i.created_at, i.archived_at
     FROM item_search_documents d
     JOIN items i ON (i.workspace_id, i.id) = (d.workspace_id, d.item_id)
                 AND (i.archived_at IS NOT NULL) = $6
@@ -21,8 +21,7 @@ SELECT i.id, r.revision, i.created_at, r.created_at AS updated_at, r.title, r.ta
        CASE WHEN r.content_type_id IS NOT NULL THEN
            jsonb_build_object('id', r.content_type_id, 'version', r.content_type_version)
        END AS content_type
-FROM page p
-JOIN items i ON i.workspace_id = $1 AND i.id = p.item_id
+FROM page i
 JOIN item_revisions r ON (r.workspace_id, r.item_id, r.revision) =
-                         (i.workspace_id, i.id, i.current_revision)
+                         ($1, i.id, i.current_revision)
 ORDER BY i.id DESC

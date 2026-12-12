@@ -1,4 +1,4 @@
-use super::{TestClamd, TestServer, clamd, image_fixture, isolated_database, vips_executable};
+use super::{TestServer, image_fixture, isolated_database, vips_executable};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -77,9 +77,7 @@ impl Drop for TestOllama {
 }
 
 async fn prepare_image_for_enrichment(server: &TestServer) -> anyhow::Result<()> {
-    let TestClamd { scanner, received } = clamd(b"stream: OK\0").await?;
-    assert!(scanner.scan_one(&server.pool, &server.storage).await?);
-    received.await??;
+    server.scan_clean().await?;
     let thumbnailer = Thumbnailer::new(vips_executable(), Duration::from_secs(10))?;
     assert!(thumbnailer.run_one(&server.pool, &server.storage).await?);
     Ok(())

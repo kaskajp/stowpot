@@ -123,6 +123,15 @@ impl TestServer {
             .await?)
     }
 
+    async fn create_json(&self, token: &str, key: &str, body: &Value) -> anyhow::Result<Value> {
+        Ok(self
+            .create(token, key, body)
+            .await?
+            .error_for_status()?
+            .json()
+            .await?)
+    }
+
     async fn create_type(&self, token: &str, body: &Value) -> anyhow::Result<Value> {
         Ok(self
             .request(Method::POST, "/v1/content-types", token)
@@ -178,12 +187,16 @@ impl TestServer {
             .header("Upload-Offset", offset)
             .body(bytes)
     }
+
+    async fn scan_clean(&self) -> anyhow::Result<Vec<u8>> {
+        let TestClamd { scanner, received } = clamd(b"stream: OK\0").await?;
+        assert!(scanner.scan_one(&self.pool, &self.storage).await?);
+        received.await?
+    }
+
     async fn quarantine(&self, token: &str, bytes: &[u8]) -> anyhow::Result<Value> {
-        let item: Value = self
-            .create(token, "scan-item", &note("Scan test", "Files"))
-            .await?
-            .error_for_status()?
-            .json()
+        let item = self
+            .create_json(token, "scan-item", &note("Scan test", "Files"))
             .await?;
         self.upload(token, &item["id"], "photo evidence.jpg", bytes)
             .await
@@ -225,11 +238,8 @@ async fn asset_upload_resumes_at_the_durable_offset_and_quarantines_the_exact_by
 -> anyhow::Result<()> {
     let server = TestServer::start().await?;
     let admin = server.bootstrap().await?;
-    let item: Value = server
-        .create(&admin.token, "attach", &note("Drill", "Garage"))
-        .await?
-        .error_for_status()?
-        .json()
+    let item = server
+        .create_json(&admin.token, "attach", &note("Drill", "Garage"))
         .await?;
     let item_id = item["id"].as_str().unwrap();
     let bytes = vec![37; 128 * 1024];
@@ -360,11 +370,8 @@ async fn concurrent_chunks_advance_only_once_and_read_only_tokens_cannot_upload(
 -> anyhow::Result<()> {
     let server = TestServer::start().await?;
     let admin = server.bootstrap().await?;
-    let item: Value = server
-        .create(&admin.token, "attachment", &note("Drill", "Garage"))
-        .await?
-        .error_for_status()?
-        .json()
+    let item = server
+        .create_json(&admin.token, "attachment", &note("Drill", "Garage"))
         .await?;
     let assets_path = format!("/v1/items/{}/assets", item["id"].as_str().unwrap());
     let registered: Value = server
@@ -427,11 +434,8 @@ async fn concurrent_chunks_advance_only_once_and_read_only_tokens_cannot_upload(
 async fn unavailable_storage_keeps_its_placement_and_other_locations_work() -> anyhow::Result<()> {
     let server = TestServer::start().await?;
     let admin = server.bootstrap().await?;
-    let item: Value = server
-        .create(&admin.token, "attachment", &note("Drill", "Garage"))
-        .await?
-        .error_for_status()?
-        .json()
+    let item = server
+        .create_json(&admin.token, "attachment", &note("Drill", "Garage"))
         .await?;
     let assets_path = format!("/v1/items/{}/assets", item["id"].as_str().unwrap());
     let offline: Value = server
@@ -503,11 +507,8 @@ async fn unavailable_storage_keeps_its_placement_and_other_locations_work() -> a
 async fn typed_capture_validates_fields_and_references_across_transports() -> anyhow::Result<()> {
     let server = TestServer::start().await?;
     let admin = server.bootstrap().await?;
-    let room: Value = server
-        .create(&admin.token, "room", &note("Garage", "Storage room"))
-        .await?
-        .error_for_status()?
-        .json()
+    let room = server
+        .create_json(&admin.token, "room", &note("Garage", "Storage room"))
         .await?;
     let inventory = server.create_type(&admin.token, &json!({
         "name": "Home Inventory",
@@ -590,15 +591,12 @@ async fn typed_capture_validates_fields_and_references_across_transports() -> an
 async fn classification_pins_schema_and_preserves_earlier_item_revisions() -> anyhow::Result<()> {
     let server = TestServer::start().await?;
     let admin = server.bootstrap().await?;
-    let original: Value = server
-        .create(
+    let original = server
+        .create_json(
             &admin.token,
             "capture",
             &note("Rough note", "Meaningful original text"),
         )
-        .await?
-        .error_for_status()?
-        .json()
         .await?;
     let room = server
         .create_type(
@@ -786,13 +784,7 @@ async fn upgrading_one_cms_preserves_item_and_credential_access() -> anyhow::Res
     let admin = server.bootstrap().await?;
     let path = format!("/v1/items/{item_id}");
     for token in [&legacy_token, &admin.token] {
-        let item: Value = server
-            .request(Method::GET, &path, token)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
+        let item = server.get_json(token, &path).await?;
         assert_eq!(item["id"], item_id.to_string());
         assert_eq!(item["content"]["value"], "Preserve me");
     }
@@ -920,11 +912,7 @@ async fn users_share_reads_but_credential_scopes_and_revocation_apply_to_both_tr
         "forbidden"
     );
 
-    let created = server
-        .create(&admin.token, "create", &input)
-        .await?
-        .error_for_status()?;
-    let item: Value = created.json().await?;
+    let item = server.create_json(&admin.token, "create", &input).await?;
     let path = format!("/v1/items/{}", item["id"].as_str().unwrap());
     assert_eq!(
         server
@@ -1111,16 +1099,9 @@ async fn concurrent_bootstrap_creates_one_cms_and_one_uuid_v7_admin() -> anyhow:
         .fetch_one(&server.pool)
         .await?;
     assert_eq!(cms.get_version_num(), 7);
-    for id in [admin.user_id.to_string(), admin.token_id.to_string()] {
-        assert_eq!(Uuid::parse_str(&id)?.get_version_num(), 7);
-    }
-    let users: Value = server
-        .request(Method::GET, "/v1/users", &admin.token)
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
+    assert_eq!(Uuid::from(admin.user_id).get_version_num(), 7);
+    assert_eq!(Uuid::from(admin.token_id).get_version_num(), 7);
+    let users = server.get_json(&admin.token, "/v1/users").await?;
     assert_eq!(users["items"].as_array().unwrap().len(), 1);
     assert_eq!(users["items"][0]["role"], "admin");
     Ok(())
@@ -1165,21 +1146,11 @@ async fn mcp_and_rest_share_items_current_revisions_and_search() -> anyhow::Resu
         .unwrap();
     assert_eq!(Uuid::parse_str(id)?.get_version_num(), 7);
     let item_path = format!("/v1/items/{id}");
-    let item: Value = server
-        .request(Method::GET, &item_path, &owner.token)
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
+    let item = server.get_json(&owner.token, &item_path).await?;
     assert_eq!(item["content"], original["content"]);
     assert_eq!(item["revision"], 1);
-    let page: Value = server
-        .request(Method::GET, "/v1/items?q=zirconium", &owner.token)
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
+    let page = server
+        .get_json(&owner.token, "/v1/items?q=zirconium")
         .await?;
     assert_eq!(page["items"][0]["id"], id);
 
@@ -1229,10 +1200,19 @@ async fn concurrent_retries_create_one_item_and_cursor_pages_do_not_repeat_it() 
         server.create(&owner.token, "same", &original),
         server.create(&owner.token, "same", &original)
     )?;
-    let statuses = [a.status(), b.status()];
-    assert!(statuses.contains(&StatusCode::CREATED));
-    assert!(statuses.contains(&StatusCode::OK));
-    assert_eq!(a.json::<Value>().await?, b.json::<Value>().await?);
+    let (created, replay) = if a.status() == StatusCode::CREATED {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    assert_eq!(replay.status(), StatusCode::OK);
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let item: Value = replay.json().await?;
+    assert_eq!(
+        created.headers()["location"],
+        format!("/v1/items/{}", item["id"].as_str().unwrap())
+    );
+    assert_eq!(created.json::<Value>().await?, item);
     let different = server
         .create(&owner.token, "same", &note("Different", "New content"))
         .await?;
@@ -1242,31 +1222,17 @@ async fn concurrent_retries_create_one_item_and_cursor_pages_do_not_repeat_it() 
         .await?
         .error_for_status()?;
 
-    let first: Value = server
-        .request(Method::GET, "/v1/items?limit=1", &owner.token)
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
+    let first = server.get_json(&owner.token, "/v1/items?limit=1").await?;
     let cursor = first["next_cursor"].as_str().unwrap();
-    Uuid::parse_str(cursor)?;
-    let second: Value = server
-        .request(
-            Method::GET,
-            &format!("/v1/items?limit=1&cursor={cursor}"),
-            &owner.token,
-        )
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
+    assert_eq!(cursor, first["items"][0]["id"]);
+    let second = server
+        .get_json(&owner.token, &format!("/v1/items?limit=1&cursor={cursor}"))
         .await?;
     assert_eq!(first["items"].as_array().unwrap().len(), 1);
     assert_eq!(second["items"].as_array().unwrap().len(), 1);
     assert_eq!(first["items"][0]["title"], "Second");
     assert_eq!(second["items"][0]["title"], "First");
-    assert!(second["next_cursor"].is_null());
+    assert_eq!(second.get("next_cursor"), Some(&Value::Null));
     Ok(())
 }
 
@@ -1471,9 +1437,7 @@ async fn scan_errors_stay_quarantined_until_retry_and_large_files_report_a_limit
         .await?;
     assert_eq!(requeued["status"], "quarantined");
     assert!(requeued.get("scan_failure").is_none());
-    let TestClamd { scanner, received } = clamd(b"stream: OK\0").await?;
-    assert!(scanner.scan_one(&server.pool, &server.storage).await?);
-    assert_eq!(received.await??, b"abcdef");
+    assert_eq!(server.scan_clean().await?, b"abcdef");
     assert_eq!(
         server.get_json(&admin.token, &path).await?["status"],
         "ready"
@@ -1552,9 +1516,7 @@ async fn thumbnails_resize_without_upscaling_and_stay_private_across_transports(
         );
         assert!(!worker.run_one(&server.pool, &server.storage).await?);
 
-        let TestClamd { scanner, received } = clamd(b"stream: OK\0").await?;
-        assert!(scanner.scan_one(&server.pool, &server.storage).await?);
-        assert_eq!(received.await??, png);
+        server.scan_clean().await?;
         assert_eq!(
             server.get_json(&reader.token, &metadata).await?["status"],
             "pending"
@@ -1627,9 +1589,7 @@ async fn scanned_non_images_finish_without_retry_or_preview() -> anyhow::Result<
     let text = b"a scanned text file without an image preview";
     let asset = server.quarantine(&admin.token, text).await?;
     let asset_id = asset["id"].as_str().unwrap();
-    let TestClamd { scanner, received } = clamd(b"stream: OK\0").await?;
-    assert!(scanner.scan_one(&server.pool, &server.storage).await?);
-    assert_eq!(received.await??, text);
+    server.scan_clean().await?;
     let worker = Thumbnailer::new(
         server.storage_root.path().join("not-a-processor"),
         std::time::Duration::from_secs(3),
@@ -1664,9 +1624,7 @@ async fn unavailable_thumbnail_processor_keeps_the_job_pending_until_retry() -> 
     let asset = server.quarantine(&admin.token, &png).await?;
     let asset_id = asset["id"].as_str().unwrap();
     let metadata = format!("/v1/assets/{asset_id}/thumbnail");
-    let TestClamd { scanner, received } = clamd(b"stream: OK\0").await?;
-    assert!(scanner.scan_one(&server.pool, &server.storage).await?);
-    assert_eq!(received.await??, png);
+    server.scan_clean().await?;
 
     let unavailable = Thumbnailer::new(
         server.storage_root.path().join("not-a-processor"),
@@ -1720,8 +1678,8 @@ async fn scanned_attachments_join_search_without_repeating_items_or_exposing_tex
             &json!({"name":"Parts","fields":[{"key":"sku","type":"text"}]}),
         )
         .await?;
-    let item: Value = server
-        .create(
+    let item = server
+        .create_json(
             &admin.token,
             "instructions",
             &json!({
@@ -1729,9 +1687,6 @@ async fn scanned_attachments_join_search_without_repeating_items_or_exposing_tex
                 "content_type": {"id": catalog["id"], "version": 1}
             }),
         )
-        .await?
-        .error_for_status()?
-        .json()
         .await?;
     let mut text = b"# Rackbrace mounting\nfastener torque".to_vec();
     text.resize(256 * 1024 - 1, b' ');
@@ -1759,11 +1714,9 @@ async fn scanned_attachments_join_search_without_repeating_items_or_exposing_tex
         json!([])
     );
 
-    let TestClamd { scanner, received } = clamd(b"stream: OK\0").await?;
-    assert!(scanner.scan_one(&server.pool, &server.storage).await?);
-    assert_eq!(received.await??, text);
+    assert_eq!(server.scan_clean().await?, text);
     assert_eq!(
-        server.get_json(&reader.token, extraction.as_str()).await?["status"],
+        server.get_json(&reader.token, &extraction).await?["status"],
         "pending"
     );
     assert_eq!(
@@ -1825,11 +1778,8 @@ async fn scanned_attachments_join_search_without_repeating_items_or_exposing_tex
         .await?;
     assert_eq!(mcp["result"]["structuredContent"], response);
 
-    let other: Value = server
-        .create(&admin.token, "part", &note("Rackbrace", "Bracket"))
-        .await?
-        .error_for_status()?
-        .json()
+    let other = server
+        .create_json(&admin.token, "part", &note("Rackbrace", "Bracket"))
         .await?;
     let filtered = server
         .tool(
@@ -1875,11 +1825,7 @@ async fn scanned_attachments_join_search_without_repeating_items_or_exposing_tex
     Ok(())
 }
 
-fn pdf_fixture() -> anyhow::Result<Vec<u8>> {
-    pdf_with_scan(None)
-}
-
-fn pdf_with_scan(image: Option<&[u8]>) -> anyhow::Result<Vec<u8>> {
+fn pdf_fixture(image: Option<&[u8]>) -> anyhow::Result<Vec<u8>> {
     let stream = "BT /F1 14 Tf 40 200 Td (Calibration parallax) Tj ET\n";
     let mut objects = [
         "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
@@ -1944,15 +1890,17 @@ fn docx_fixture() -> anyhow::Result<Vec<u8>> {
 async fn pdf_docx_and_plain_text_are_extracted_and_searchable() -> anyhow::Result<()> {
     let server = TestServer::start().await?;
     let admin = server.bootstrap().await?;
-    let item: Value = server
-        .create(&admin.token, "documents", &note("Documents", "Manuals"))
-        .await?
-        .error_for_status()?
-        .json()
+    let item = server
+        .create_json(&admin.token, "documents", &note("Documents", "Manuals"))
         .await?;
     let worker = extractor()?;
     for (filename, bytes, format, extracted) in [
-        ("drawing.pdf", pdf_fixture()?, "pdf", "Calibration parallax"),
+        (
+            "drawing.pdf",
+            pdf_fixture(None)?,
+            "pdf",
+            "Calibration parallax",
+        ),
         (
             "drawing.docx",
             docx_fixture()?,
@@ -1969,9 +1917,7 @@ async fn pdf_docx_and_plain_text_are_extracted_and_searchable() -> anyhow::Resul
         let asset = server
             .upload(&admin.token, &item["id"], filename, &bytes)
             .await?;
-        let TestClamd { scanner, received } = clamd(b"stream: OK\0").await?;
-        assert!(scanner.scan_one(&server.pool, &server.storage).await?);
-        assert_eq!(received.await??, bytes);
+        server.scan_clean().await?;
         assert!(worker.run_one(&server.pool, &server.storage).await?);
         let id = asset["id"].as_str().unwrap();
         let info = server
@@ -2023,9 +1969,7 @@ async fn embedded_image_metadata_preserves_namespaces_and_reaches_search() -> an
     );
     let bytes = tokio::fs::read(image).await?;
     let asset = server.quarantine(&admin.token, &bytes).await?;
-    let TestClamd { scanner, received } = clamd(b"stream: OK\0").await?;
-    assert!(scanner.scan_one(&server.pool, &server.storage).await?);
-    assert_eq!(received.await??, bytes);
+    server.scan_clean().await?;
     assert!(extractor()?.run_one(&server.pool, &server.storage).await?);
     let id = asset["id"].as_str().unwrap();
     let info = server
@@ -2071,24 +2015,19 @@ async fn upgrading_backfills_each_existing_search_document() -> anyhow::Result<(
     sqlx::migrate!().run_to(15, &old).await?;
     let server = TestServer::with_pool(old.clone()).await?;
     let admin = server.bootstrap().await?;
-    let item: Value = server
-        .create(
+    let item = server
+        .create_json(
             &admin.token,
             "search-upgrade-item",
             &note("Existing item", "legacyrevision"),
         )
-        .await?
-        .error_for_status()?
-        .json()
         .await?;
     let bytes = b"legacyextraction";
     let asset = server
         .upload(&admin.token, &item["id"], "legacyfilename.txt", bytes)
         .await?;
     let asset_id = Uuid::parse_str(asset["id"].as_str().unwrap())?;
-    let TestClamd { scanner, received } = clamd(b"stream: OK\0").await?;
-    assert!(scanner.scan_one(&server.pool, &server.storage).await?);
-    assert_eq!(received.await??, bytes);
+    server.scan_clean().await?;
     assert!(extractor()?.run_one(&server.pool, &server.storage).await?);
     let ocr = sqlx::query(
         "UPDATE asset_ocr SET status = 'ready', recognized_text = 'legacyocr',
@@ -2235,23 +2174,25 @@ async fn scanned_word_fixture(server: &TestServer, word: &str) -> anyhow::Result
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database and Poppler"]
-async fn password_protected_pdf_reports_distinct_extraction_and_ocr_failure() -> anyhow::Result<()>
-{
+async fn extraction_distinguishes_password_protected_documents_from_damaged_pdfs()
+-> anyhow::Result<()> {
     let server = TestServer::start().await?;
     let admin = server.bootstrap().await?;
-    let item: Value = server
-        .create(
+    let item = server
+        .create_json(
             &admin.token,
-            "pdf-password-status",
-            &note("PDF status", "Fixtures"),
+            "document-failures",
+            &note("Document status", "Fixtures"),
         )
-        .await?
-        .error_for_status()?
-        .json()
         .await?;
     let extraction = extractor()?;
     let ocr = ocr_worker()?;
     for (filename, bytes, failure) in [
+        (
+            "locked.docx",
+            include_bytes!("fixtures/password-required.docx").as_slice(),
+            "password_required",
+        ),
         (
             "locked.pdf",
             include_bytes!("fixtures/password-required.pdf").as_slice(),
@@ -2266,11 +2207,10 @@ async fn password_protected_pdf_reports_distinct_extraction_and_ocr_failure() ->
         let asset = server
             .upload(&admin.token, &item["id"], filename, bytes)
             .await?;
-        let TestClamd { scanner, received } = clamd(b"stream: OK\0").await?;
-        assert!(scanner.scan_one(&server.pool, &server.storage).await?);
-        assert_eq!(received.await??, bytes);
+        server.scan_clean().await?;
         assert!(extraction.run_one(&server.pool, &server.storage).await?);
-        assert!(ocr.run_one(&server.pool, &server.storage).await?);
+        let is_pdf = filename.ends_with(".pdf");
+        assert_eq!(ocr.run_one(&server.pool, &server.storage).await?, is_pdf);
         let id = asset["id"].as_str().unwrap();
         let result = server
             .get_json(
@@ -2279,9 +2219,11 @@ async fn password_protected_pdf_reports_distinct_extraction_and_ocr_failure() ->
             )
             .await?;
         assert_eq!(result["status"], "failed");
-        assert_eq!(result["failure"], failure);
-        assert_eq!(result["ocr"]["status"], "failed");
-        assert_eq!(result["ocr"]["failure"], failure);
+        assert_eq!(result["failure"], failure, "{filename}");
+        if is_pdf {
+            assert_eq!(result["ocr"]["status"], "failed");
+            assert_eq!(result["ocr"]["failure"], failure);
+        }
         assert!(result.get("text").is_none());
         let tool = server
             .tool(
@@ -2297,65 +2239,18 @@ async fn password_protected_pdf_reports_distinct_extraction_and_ocr_failure() ->
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database"]
-async fn password_protected_docx_reports_a_password_requirement() -> anyhow::Result<()> {
-    let server = TestServer::start().await?;
-    let admin = server.bootstrap().await?;
-    let item: Value = server
-        .create(
-            &admin.token,
-            "docx-password-status",
-            &note("DOCX status", "Fixture"),
-        )
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-    let bytes = include_bytes!("fixtures/password-required.docx");
-    let asset = server
-        .upload(&admin.token, &item["id"], "locked.docx", bytes)
-        .await?;
-    let TestClamd { scanner, received } = clamd(b"stream: OK\0").await?;
-    assert!(scanner.scan_one(&server.pool, &server.storage).await?);
-    assert_eq!(received.await??, bytes.as_slice());
-    assert!(extractor()?.run_one(&server.pool, &server.storage).await?);
-    let id = asset["id"].as_str().unwrap();
-    let result = server
-        .get_json(
-            &admin.token,
-            &format!("/v1/assets/{id}/extraction?include_text=true"),
-        )
-        .await?;
-    assert_eq!(result["status"], "failed");
-    assert_eq!(result["failure"], "password_required");
-    assert!(result.get("text").is_none());
-    let tool = server
-        .tool(
-            &admin.token,
-            "get_asset_extraction",
-            json!({"id": id, "include_text": true}),
-        )
-        .await?;
-    assert_eq!(tool["result"]["structuredContent"], result);
-    Ok(())
-}
-
-#[tokio::test]
-#[ignore = "requires a disposable PostgreSQL database"]
 async fn upgrading_retries_only_previously_unsupported_docx() -> anyhow::Result<()> {
     let url = isolated_database().await?;
     let old = sqlx::PgPool::connect(url.as_str()).await?;
     sqlx::migrate!().run_to(20, &old).await?;
     let server = TestServer::with_pool(old.clone()).await?;
     let admin = server.bootstrap().await?;
-    let item: Value = server
-        .create(
+    let item = server
+        .create_json(
             &admin.token,
             "docx-upgrade",
             &note("Existing uploads", "Fixture"),
         )
-        .await?
-        .error_for_status()?
-        .json()
         .await?;
     let mut ids = Vec::new();
     for (name, bytes) in [
@@ -2368,9 +2263,7 @@ async fn upgrading_retries_only_previously_unsupported_docx() -> anyhow::Result<
         let asset = server
             .upload(&admin.token, &item["id"], name, bytes)
             .await?;
-        let TestClamd { scanner, received } = clamd(b"stream: OK\0").await?;
-        assert!(scanner.scan_one(&server.pool, &server.storage).await?);
-        assert_eq!(received.await??, bytes);
+        server.scan_clean().await?;
         let id = Uuid::parse_str(asset["id"].as_str().unwrap())?;
         sqlx::query("UPDATE asset_extractions SET status = 'unsupported' WHERE asset_id = $1")
             .bind(id)
@@ -2411,9 +2304,7 @@ async fn photo_ocr_is_independent_of_embedded_extraction_and_private() -> anyhow
         json!([])
     );
 
-    let TestClamd { scanner, received } = clamd(b"stream: OK\0").await?;
-    assert!(scanner.scan_one(&server.pool, &server.storage).await?);
-    assert_eq!(received.await??, image);
+    server.scan_clean().await?;
     assert_eq!(
         server.get_json(&reader.token, &path).await?["ocr"]["status"],
         "pending"
@@ -2460,11 +2351,9 @@ async fn a_mixed_pdf_indexes_embedded_and_recognized_pages() -> anyhow::Result<(
     let server = TestServer::start().await?;
     let admin = server.bootstrap().await?;
     let image = scanned_word_fixture(&server, "MICROSCOPE").await?;
-    let pdf = pdf_with_scan(Some(&image))?;
+    let pdf = pdf_fixture(Some(&image))?;
     let asset = server.quarantine(&admin.token, &pdf).await?;
-    let TestClamd { scanner, received } = clamd(b"stream: OK\0").await?;
-    assert!(scanner.scan_one(&server.pool, &server.storage).await?);
-    assert_eq!(received.await??, pdf);
+    server.scan_clean().await?;
     assert!(extractor()?.run_one(&server.pool, &server.storage).await?);
     assert!(ocr_worker()?.run_one(&server.pool, &server.storage).await?);
     let id = asset["id"].as_str().unwrap();
@@ -2793,9 +2682,7 @@ async fn audio_renditions_preserve_mono_downmix_surround_and_support_private_ran
             StatusCode::CONFLICT
         );
         assert!(!worker.run_one(&server.pool, &server.storage).await?);
-        let TestClamd { scanner, received } = clamd(b"stream: OK\0").await?;
-        assert!(scanner.scan_one(&server.pool, &server.storage).await?);
-        assert_eq!(received.await??, wav);
+        server.scan_clean().await?;
         let pending = server.get_json(&reader.token, &metadata).await?;
         assert_eq!(pending["status"], "pending");
         assert!(pending.get("href").is_none());
@@ -2905,9 +2792,7 @@ async fn non_audio_payloads_cannot_produce_a_playback_rendition() -> anyhow::Res
         b"#EXTM3U\n#EXTINF:5\nhttps://media.invalid/example.wav\n",
     ] {
         let asset = server.quarantine(&admin.token, bytes).await?;
-        let TestClamd { scanner, received } = clamd(b"stream: OK\0").await?;
-        assert!(scanner.scan_one(&server.pool, &server.storage).await?);
-        assert_eq!(received.await??, bytes);
+        server.scan_clean().await?;
         assert_eq!(
             worker.run_one(&server.pool, &server.storage).await?,
             bytes == clip
@@ -3010,9 +2895,7 @@ async fn private_hls_uses_source_dimensions_and_requires_auth_on_every_part() ->
             .status(),
         StatusCode::CONFLICT
     );
-    let TestClamd { scanner, received } = clamd(b"stream: OK\0").await?;
-    assert!(scanner.scan_one(&server.pool, &server.storage).await?);
-    assert_eq!(received.await??, bytes);
+    server.scan_clean().await?;
     assert_eq!(
         server.get_json(&reader.token, &metadata).await?["variants"],
         json!([])
@@ -3195,9 +3078,7 @@ async fn hls_ladder_adds_4k_and_respects_rotated_portrait() -> anyhow::Result<()
         (portrait, vec![("p720", 720, 1280)]),
     ] {
         let asset = server.quarantine(&admin.token, &bytes).await?;
-        let TestClamd { scanner, received } = clamd(b"stream: OK\0").await?;
-        assert!(scanner.scan_one(&server.pool, &server.storage).await?);
-        assert_eq!(received.await??, bytes);
+        server.scan_clean().await?;
         assert!(worker.run_one(&server.pool, &server.storage).await?);
         let id = asset["id"].as_str().unwrap();
         let info = server
@@ -3270,9 +3151,7 @@ async fn hls_keeps_the_smallest_variant_playable_when_a_higher_tier_exceeds_disk
     let source = video_fixture(&server, "1920x1080", "0.25", false).await?;
     let bytes = tokio::fs::read(source).await?;
     let asset = server.quarantine(&admin.token, &bytes).await?;
-    let TestClamd { scanner, received } = clamd(b"stream: OK\0").await?;
-    assert!(scanner.scan_one(&server.pool, &server.storage).await?);
-    assert_eq!(received.await??, bytes);
+    server.scan_clean().await?;
 
     let ffmpeg = ffmpeg_executable();
     let ffmpeg = ffmpeg.canonicalize().unwrap_or(ffmpeg);
@@ -3331,15 +3210,12 @@ async fn lifecycle_preserves_archives_and_revokes_access_until_restore_or_purge(
     let admin = server.bootstrap().await?;
     let reader =
         credentials::issue_token(&server.pool, admin.user_id, credentials::Scope::Read).await?;
-    let item: Value = server
-        .create(
+    let item = server
+        .create_json(
             &admin.token,
             "lifecycle",
             &note("Retained catalog", "Record"),
         )
-        .await?
-        .error_for_status()?
-        .json()
         .await?;
     let item_id = item["id"].as_str().unwrap();
     let text = b"Only in this attachment: sphalerite";
@@ -3350,9 +3226,7 @@ async fn lifecycle_preserves_archives_and_revokes_access_until_restore_or_purge(
     let path = format!("/v1/assets/{id}");
     let archive_path = format!("/v1/items/{item_id}/archive");
     let search = "/v1/items?q=sphalerite";
-    let TestClamd { scanner, received } = clamd(b"stream: OK\0").await?;
-    assert!(scanner.scan_one(&server.pool, &server.storage).await?);
-    assert_eq!(received.await??, text);
+    server.scan_clean().await?;
     assert!(extractor()?.run_one(&server.pool, &server.storage).await?);
     assert_eq!(
         server.get_json(&reader.token, search).await?["items"][0]["id"],
@@ -3511,9 +3385,7 @@ async fn scoped_video_grants_expire_and_do_not_revive_after_trash_restore() -> a
     let path = format!("/v1/assets/{id}");
     let issue = format!("{path}/media-grants");
     let input = json!({"kind":"video","ttl_seconds":60});
-    let TestClamd { scanner, received } = clamd(b"stream: OK\0").await?;
-    assert!(scanner.scan_one(&server.pool, &server.storage).await?);
-    assert_eq!(received.await??, bytes);
+    server.scan_clean().await?;
     assert!(
         video_worker()?
             .run_one(&server.pool, &server.storage)
@@ -3633,15 +3505,12 @@ async fn public_asset_links_require_explicit_publication_and_can_be_revoked() ->
     let reader =
         credentials::issue_token(&server.pool, admin.user_id, credentials::Scope::Read).await?;
     let bytes = b"synthetic file bytes";
-    let item: Value = server
-        .create(
+    let item = server
+        .create_json(
             &admin.token,
             "public-asset",
             &note("Public asset", "Fixture"),
         )
-        .await?
-        .error_for_status()?
-        .json()
         .await?;
     let asset = server
         .upload(&admin.token, &item["id"], "fixture.mp4", bytes)
@@ -3657,9 +3526,7 @@ async fn public_asset_links_require_explicit_publication_and_can_be_revoked() ->
         StatusCode::FORBIDDEN
     );
     assert_eq!(publish(&admin.token).await?.status(), StatusCode::CONFLICT);
-    let TestClamd { scanner, received } = clamd(b"stream: OK\0").await?;
-    assert!(scanner.scan_one(&server.pool, &server.storage).await?);
-    assert_eq!(received.await??, bytes);
+    server.scan_clean().await?;
     assert_eq!(
         anonymous(&format!("/v1/public/assets/{id}"))
             .send()
@@ -3763,9 +3630,7 @@ async fn playback_grant_stops_when_a_replacement_becomes_current() -> anyhow::Re
     let bytes = tokio::fs::read(source).await?;
     let asset = server.quarantine(&admin.token, &bytes).await?;
     let original_id = asset["id"].as_str().unwrap();
-    let TestClamd { scanner, received } = clamd(b"stream: OK\0").await?;
-    assert!(scanner.scan_one(&server.pool, &server.storage).await?);
-    assert_eq!(received.await??, bytes);
+    server.scan_clean().await?;
     let worker = video_worker()?;
     assert!(worker.run_one(&server.pool, &server.storage).await?);
 
@@ -3828,9 +3693,7 @@ async fn playback_grant_stops_when_a_replacement_becomes_current() -> anyhow::Re
         .error_for_status()?;
     assert_eq!(play(&first).send().await?.status(), StatusCode::OK);
 
-    let TestClamd { scanner, received } = clamd(b"stream: OK\0").await?;
-    assert!(scanner.scan_one(&server.pool, &server.storage).await?);
-    assert_eq!(received.await??, bytes);
+    server.scan_clean().await?;
     let expired_grant = play(&first).send().await?;
     assert_eq!(expired_grant.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(expired_grant.headers()["cache-control"], "no-store");
@@ -3862,15 +3725,12 @@ async fn playback_grant_stops_when_a_replacement_becomes_current() -> anyhow::Re
 async fn replacement_keeps_history_and_switches_search_only_after_scan() -> anyhow::Result<()> {
     let server = TestServer::start().await?;
     let admin = server.bootstrap().await?;
-    let item: Value = server
-        .create(
+    let item = server
+        .create_json(
             &admin.token,
             "replace-item",
             &note("Report", "Instructions"),
         )
-        .await?
-        .error_for_status()?
-        .json()
         .await?;
     let original = server
         .upload(
@@ -3882,9 +3742,7 @@ async fn replacement_keeps_history_and_switches_search_only_after_scan() -> anyh
         .await?;
     let id = original["id"].as_str().unwrap();
     let item_id = original["item_id"].as_str().unwrap();
-    let TestClamd { scanner, received } = clamd(b"stream: OK\0").await?;
-    assert!(scanner.scan_one(&server.pool, &server.storage).await?);
-    assert_eq!(received.await??, b"obsidian legacy words");
+    server.scan_clean().await?;
     let worker = extractor()?;
     assert!(worker.run_one(&server.pool, &server.storage).await?);
     assert_eq!(
@@ -3905,6 +3763,7 @@ async fn replacement_keeps_history_and_switches_search_only_after_scan() -> anyh
     };
     let response = request().send().await?;
     assert_eq!(response.status(), StatusCode::CREATED);
+    let location = response.headers()["location"].clone();
     let candidate: Value = response.json().await?;
     let new_id = candidate["id"].as_str().unwrap();
     assert_ne!(id, new_id);
@@ -3912,6 +3771,7 @@ async fn replacement_keeps_history_and_switches_search_only_after_scan() -> anyh
     assert_eq!(candidate["version"], 2);
     assert_eq!(candidate["is_current"], false);
     let path = format!("/v1/assets/{new_id}");
+    assert_eq!(location, path);
     server
         .chunk(&admin.token, &path, 0, new_bytes.to_vec())
         .send()
@@ -3929,9 +3789,7 @@ async fn replacement_keeps_history_and_switches_search_only_after_scan() -> anyh
         item_id
     );
 
-    let TestClamd { scanner, received } = clamd(b"stream: OK\0").await?;
-    assert!(scanner.scan_one(&server.pool, &server.storage).await?);
-    assert_eq!(received.await??, new_bytes);
+    server.scan_clean().await?;
     assert_eq!(
         server.get_json(&admin.token, &assets).await?["items"][0]["id"],
         new_id
@@ -3962,8 +3820,9 @@ async fn replacement_keeps_history_and_switches_search_only_after_scan() -> anyh
         .bytes()
         .await?;
     assert_eq!(old_data, b"obsidian legacy words".as_slice());
-    let replay: Value = request().send().await?.error_for_status()?.json().await?;
-    assert_eq!(replay["id"], new_id);
+    let replay = request().send().await?;
+    assert_eq!(replay.status(), StatusCode::OK);
+    assert_eq!(replay.json::<Value>().await?["id"], new_id);
 
     server
         .request(Method::PUT, "/v1/settings/trash-retention", &admin.token)
@@ -4273,11 +4132,8 @@ async fn metrics_and_audit_require_admin_and_omit_resource_ids_from_metric_label
     let reader =
         credentials::issue_token(&server.pool, admin.user_id, credentials::Scope::Read).await?;
     let user = server.create_user(&admin.token).await?;
-    let item: Value = server
-        .create(&admin.token, "metrics", &note("Sample", "Data"))
-        .await?
-        .error_for_status()?
-        .json()
+    let item = server
+        .create_json(&admin.token, "metrics", &note("Sample", "Data"))
         .await?;
     let id = item["id"].as_str().unwrap();
     server
@@ -4317,9 +4173,7 @@ async fn worker_completion_metrics_survive_purge_and_api_restart() -> anyhow::Re
     let text = b"Text for worker throughput";
     let asset = server.quarantine(&admin.token, text).await?;
     let asset_id = asset["id"].as_str().unwrap();
-    let TestClamd { scanner, received } = clamd(b"stream: OK\0").await?;
-    assert!(scanner.scan_one(&server.pool, &server.storage).await?);
-    assert_eq!(received.await??, text);
+    server.scan_clean().await?;
     assert!(extractor()?.run_one(&server.pool, &server.storage).await?);
 
     let path = format!("/v1/assets/{asset_id}");

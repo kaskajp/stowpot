@@ -1,8 +1,8 @@
 use crate::{
-    assets::{self, Asset, AssetInput, CreateOutcome, Status},
+    assets::{self, Asset, AssetInput, Status},
     credentials::Principal,
     error::Error,
-    idempotency::validate_idempotency_key,
+    idempotency::{CreateOutcome, validate_idempotency_key},
     ids::{AssetId, AssetSeriesId, CmsId},
     pagination::{Page, PageQuery, page_limit},
     storage::Storage,
@@ -37,7 +37,7 @@ pub(crate) async fn create(
     id: AssetId,
     input: AssetInput,
     key: &str,
-) -> Result<CreateOutcome, Error> {
+) -> Result<CreateOutcome<Asset>, Error> {
     principal.require_write()?;
     let key = validate_idempotency_key(Some(key))?;
     let filename = assets::validate_filename(&input.filename)?;

@@ -3,6 +3,7 @@ use crate::{
     credentials::Principal,
     error::Error,
     ids::{AssetId, CmsId, ThumbnailClaimId},
+    processing,
     storage::Storage,
 };
 use anyhow::ensure;
@@ -16,7 +17,7 @@ use std::{
     process::Stdio,
     time::Duration,
 };
-use tokio::{fs::File, io::AsyncReadExt, process::Command};
+use tokio::{fs::File, io::AsyncReadExt};
 
 const SIDE: usize = 512;
 const MAX_INPUT_BYTES: u64 = 64 * 1024 * 1024;
@@ -111,7 +112,7 @@ impl Thumbnailer {
             .await
             .unwrap_or(Err(Failure::TimedOut));
         match outcome {
-            Ok(Some(preview)) => self.publish(pool, storage, &claim, preview).await?,
+            Ok(Some(preview)) => Self::publish(pool, storage, &claim, preview).await?,
             Ok(None) => finish_without_preview(pool, &claim, None).await?,
             Err(failure) => finish_without_preview(pool, &claim, Some(failure)).await?,
         }
@@ -171,26 +172,16 @@ impl Thumbnailer {
             .and_then(|name| name.to_str())
             .ok_or(Failure::StorageUnavailable)?;
         let output = format!("{temporary_name}/{OUTPUT_FILE}[Q=82,strip]");
-        let mut command = Command::new(&self.executable);
-        command.env_clear();
-        if let Some(path) = std::env::var_os("PATH") {
-            command.env("PATH", path);
-        }
-        #[cfg(windows)]
-        if let Some(system_root) = std::env::var_os("SystemRoot") {
-            command.env("SystemRoot", system_root);
-        }
-        let status = command
+        let status = processing::command(&self.executable)
             .current_dir(directory)
             .env("VIPS_CONCURRENCY", "1")
             .arg("thumbnail")
             .arg(format!("{}.staged", claim.asset_id))
             .arg(output)
-            .args(["512", "--height=512", "--size=down", "--fail-on=warning"])
-            .stdin(Stdio::null())
+            .arg(SIDE.to_string())
+            .arg(format!("--height={SIDE}"))
+            .args(["--size=down", "--fail-on=warning"])
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
             .status()
             .await
             .map_err(|_| Failure::ProcessorUnavailable)?;
@@ -212,7 +203,6 @@ impl Thumbnailer {
     }
 
     async fn publish(
-        &self,
         pool: &PgPool,
         storage: &Storage,
         claim: &Claim,

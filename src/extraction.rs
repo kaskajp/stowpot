@@ -149,23 +149,7 @@ impl Extractor {
         let path = tokio::fs::canonicalize(Storage::file_path(directory, claim.asset_id))
             .await
             .map_err(|_| Failure::StorageUnavailable)?;
-        let file = File::open(&path)
-            .await
-            .map_err(|_| Failure::StorageUnavailable)?;
-        if file
-            .metadata()
-            .await
-            .map_err(|_| Failure::StorageUnavailable)?
-            .len()
-            != claim.size_bytes as u64
-        {
-            return Err(Failure::StorageUnavailable);
-        }
-        let mut header = Vec::new();
-        file.take(16)
-            .read_to_end(&mut header)
-            .await
-            .map_err(|_| Failure::StorageUnavailable)?;
+        let header = processing::read_header(&path, claim.size_bytes as u64).await?;
         let Some(format) = detect_format(&header, &claim.filename) else {
             return Ok(None);
         };

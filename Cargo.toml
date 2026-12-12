@@ -31,9 +31,12 @@ tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process"
 tokio-util = { version = "0.7", features = ["io"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-uuid = { version = "1", features = ["serde", "v4", "v7"] }
+uuid = { version = "1", features = ["serde", "v7"] }
 zip = { version = "8", default-features = false, features = ["deflate"] }
 walkdir = "2.5"
 fs4 = "1.1.1"
 jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto"] }
 cfb = "0.17.0"
+
+[dev-dependencies]
+uuid = { version = "1", features = ["v4"] }

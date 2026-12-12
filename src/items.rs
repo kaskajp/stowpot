@@ -2,8 +2,9 @@ use crate::{
     content_types::{self, ItemReference, TypeVersion},
     credentials::Principal,
     error::Error,
-    idempotency::validate_idempotency_key,
+    idempotency::{CreateOutcome, validate_idempotency_key},
     ids::{CmsId, ItemId},
+    pagination::{Page, page_limit},
 };
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
@@ -14,17 +15,15 @@ use std::time::Instant;
 use uuid::Uuid;
 
 const MAX_CONTENT_BYTES: usize = 32 * 1024;
-const MAX_PAGE_SIZE: u16 = 100;
-const DEFAULT_PAGE_SIZE: u16 = 50;
 const MAX_TITLE_CHARS: usize = 200;
 const MAX_TAGS: usize = 32;
 const MAX_TAG_CHARS: usize = 80;
 const MAX_SEARCH_CHARS: usize = 512;
 const INITIAL_REVISION: i32 = 1;
 
-#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[derive(Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(tag = "format", content = "value", rename_all = "snake_case")]
-pub(crate) enum Content {
+enum Content {
     Markdown(String),
     Json(Value),
 }
@@ -54,15 +53,15 @@ impl<'de> Deserialize<'de> for TypeSelection {
     }
 }
 
-#[derive(Default, Deserialize, JsonSchema)]
+#[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ListInput {
-    pub(crate) cursor: Option<ItemId>,
-    pub(crate) limit: Option<u16>,
-    pub(crate) q: Option<String>,
+    cursor: Option<ItemId>,
+    limit: Option<u16>,
+    q: Option<String>,
     #[serde(default)]
-    pub(crate) archived: bool,
-    pub(crate) content_type_id: Option<crate::ids::ContentTypeId>,
+    archived: bool,
+    content_type_id: Option<crate::ids::ContentTypeId>,
 }
 
 #[derive(FromRow, JsonSchema, Serialize)]
@@ -95,31 +94,14 @@ pub(crate) struct ItemSummary {
     content_type: Option<TypeVersion>,
 }
 
-#[derive(JsonSchema, Serialize)]
-pub(crate) struct ItemPage {
-    items: Vec<ItemSummary>,
-    next_cursor: Option<ItemId>,
-}
-
-pub(crate) enum CreateOutcome {
-    Created(Item),
-    Replayed(Item),
-}
-
-impl CreateOutcome {
-    pub(crate) fn into_item(self) -> Item {
-        match self {
-            Self::Created(item) | Self::Replayed(item) => item,
-        }
-    }
-}
+pub(crate) type ItemPage = Page<ItemSummary, ItemId>;
 
 pub(crate) async fn create(
     pool: &PgPool,
     principal: Principal,
     input: ItemInput,
     key: Option<&str>,
-) -> Result<CreateOutcome, Error> {
+) -> Result<CreateOutcome<Item>, Error> {
     principal.require_write()?;
     let input = input.validate()?;
     let content_type = match input.content_type {
@@ -219,10 +201,7 @@ pub(crate) async fn list(
     principal: Principal,
     input: ListInput,
 ) -> Result<ItemPage, Error> {
-    let limit = input.limit.unwrap_or(DEFAULT_PAGE_SIZE);
-    if limit == 0 || limit > MAX_PAGE_SIZE {
-        return Err(Error::Invalid("limit must be between 1 and 100"));
-    }
+    let limit = page_limit(input.limit)?;
     let search = input.q.as_deref().map(str::trim).filter(|q| !q.is_empty());
     if search.is_some_and(|q| q.chars().count() > MAX_SEARCH_CHARS || q.contains('\0')) {
         return Err(Error::Invalid(
@@ -232,7 +211,7 @@ pub(crate) async fn list(
 
     let before = input.cursor.unwrap_or(Uuid::max().into());
     let fetch_limit = i64::from(limit) + 1;
-    let mut items = if let Some(search) = search {
+    let items = if let Some(search) = search {
         let acquire_started = Instant::now();
         let mut connection = pool.acquire().await?;
         let pool_wait_ms = acquire_started.elapsed().as_secs_f64() * 1_000.0;
@@ -284,14 +263,7 @@ pub(crate) async fn list(
             .await?
     };
 
-    let has_more = items.len() > usize::from(limit);
-    items.truncate(usize::from(limit));
-    let next_cursor = if has_more {
-        items.last().map(|item| item.id)
-    } else {
-        None
-    };
-    Ok(ItemPage { items, next_cursor })
+    Ok(Page::from_rows(items, limit, |item| item.id))
 }
 
 pub(crate) async fn revise(

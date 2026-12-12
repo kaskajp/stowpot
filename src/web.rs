@@ -8,12 +8,13 @@ use crate::{
     error::Error,
     extraction::{self, Extraction},
     grants::{self, IssuedGrant, Kind},
+    idempotency::CreateOutcome,
     ids::{
         AssetId, AuditEventId, ContentTypeId, ItemId, MediaGrantId, TokenId, UserId, VideoVariantId,
     },
     image_enrichment::{self, Enrichment, Suggestions},
     imports::{self, ImportFile, ImportFileInput, ImportSummary},
-    items::{self, CreateOutcome, Item, ItemInput, ItemPage, ListInput},
+    items::{self, Item, ItemInput, ItemPage, ListInput},
     lifecycle::{self, Archive, AuditEvent, Retention, TrashedAsset},
     mcp::CmsTools,
     metrics::{self, HttpMetrics},
@@ -38,7 +39,7 @@ use axum::{
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::PgPool;
 use std::time::Instant;
@@ -284,18 +285,7 @@ async fn begin_replacement(
         "Idempotency-Key is required for replacements",
     ))?;
     let outcome = asset_revisions::create(&pool, &storage, principal, id, input, key).await?;
-    Ok(match outcome {
-        assets::CreateOutcome::Created(asset) => {
-            let location = format!("/v1/assets/{}", asset.id);
-            (
-                StatusCode::CREATED,
-                [(header::LOCATION, location)],
-                Json(asset),
-            )
-                .into_response()
-        }
-        assets::CreateOutcome::Replayed(asset) => Json(asset).into_response(),
-    })
+    Ok(asset_response(outcome))
 }
 
 async fn list_asset_revisions(
@@ -531,19 +521,29 @@ async fn create_item(
 ) -> Result<Response, Error> {
     let Json(input) = body.map_err(json_error)?;
     let idempotency_key = idempotency_key(&headers)?;
-    let response = match items::create(&pool, principal, input, idempotency_key).await? {
-        CreateOutcome::Created(item) => {
-            let location = format!("/v1/items/{}", item.id);
-            (
-                StatusCode::CREATED,
-                [(header::LOCATION, location)],
-                Json(item),
-            )
-                .into_response()
-        }
-        CreateOutcome::Replayed(item) => Json(item).into_response(),
-    };
-    Ok(response)
+    let outcome = items::create(&pool, principal, input, idempotency_key).await?;
+    Ok(create_response(outcome, |item| {
+        format!("/v1/items/{}", item.id)
+    }))
+}
+
+fn asset_response(outcome: CreateOutcome<Asset>) -> Response {
+    create_response(outcome, |asset| format!("/v1/assets/{}", asset.id))
+}
+
+fn create_response<T: Serialize>(
+    outcome: CreateOutcome<T>,
+    location: impl FnOnce(&T) -> String,
+) -> Response {
+    match outcome {
+        CreateOutcome::Created(value) => (
+            StatusCode::CREATED,
+            [(header::LOCATION, location(&value))],
+            Json(value),
+        )
+            .into_response(),
+        CreateOutcome::Replayed(value) => Json(value).into_response(),
+    }
 }
 
 fn idempotency_key(headers: &HeaderMap) -> Result<Option<&str>, Error> {
@@ -576,18 +576,7 @@ async fn create_asset(
         idempotency_key(&headers)?,
     )
     .await?;
-    Ok(match outcome {
-        assets::CreateOutcome::Created(asset) => {
-            let location = format!("/v1/assets/{}", asset.id);
-            (
-                StatusCode::CREATED,
-                [(header::LOCATION, location)],
-                Json(asset),
-            )
-                .into_response()
-        }
-        assets::CreateOutcome::Replayed(asset) => Json(asset).into_response(),
-    })
+    Ok(asset_response(outcome))
 }
 
 async fn get_asset(

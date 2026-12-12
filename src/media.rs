@@ -2,7 +2,7 @@ use crate::processing;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use tokio::{fs::File, io::AsyncReadExt, process::Command};
+use tokio::process::Command;
 
 const PROBE_OUTPUT_BYTES: usize = 64 * 1024;
 
@@ -61,8 +61,6 @@ pub(crate) enum Container {
     Mp4,
     Matroska,
 }
-
-pub(crate) const HEADER_BYTES: usize = 16;
 
 impl Container {
     pub(crate) fn detect(header: &[u8]) -> Option<Self> {
@@ -220,22 +218,6 @@ pub(crate) async fn probe(
 }
 
 pub(crate) async fn source_container(path: &Path, size: u64) -> Result<Option<Container>, Failure> {
-    let file = File::open(path)
-        .await
-        .map_err(|_| Failure::StorageUnavailable)?;
-    if file
-        .metadata()
-        .await
-        .map_err(|_| Failure::StorageUnavailable)?
-        .len()
-        != size
-    {
-        return Err(Failure::StorageUnavailable);
-    }
-    let mut header = Vec::new();
-    file.take(HEADER_BYTES as u64)
-        .read_to_end(&mut header)
-        .await
-        .map_err(|_| Failure::StorageUnavailable)?;
+    let header = processing::read_header(path, size).await?;
     Ok(Container::detect(&header))
 }

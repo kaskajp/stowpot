@@ -1,7 +1,7 @@
 use crate::{
     credentials::Principal,
     error::Error,
-    idempotency::validate_idempotency_key,
+    idempotency::{CreateOutcome, validate_idempotency_key},
     ids::{AssetId, AssetSeriesId, ItemId},
     pagination::{Page, PageQuery, page_limit},
     scan::ScanFailure,
@@ -62,19 +62,6 @@ pub(crate) struct Asset {
     created_at: DateTime<Utc>,
 }
 
-pub(crate) enum CreateOutcome {
-    Created(Asset),
-    Replayed(Asset),
-}
-
-impl CreateOutcome {
-    pub(crate) fn into_asset(self) -> Asset {
-        match self {
-            Self::Created(asset) | Self::Replayed(asset) => asset,
-        }
-    }
-}
-
 pub(crate) async fn create(
     pool: &PgPool,
     storage: &Storage,
@@ -82,7 +69,7 @@ pub(crate) async fn create(
     item_id: ItemId,
     input: AssetInput,
     key: Option<&str>,
-) -> Result<CreateOutcome, Error> {
+) -> Result<CreateOutcome<Asset>, Error> {
     principal.require_write()?;
     let filename = validate_filename(&input.filename)?;
     let location = storage.select(input.storage_location.as_deref(), input.size_bytes)?;

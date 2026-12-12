@@ -2,10 +2,12 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::{io::ErrorKind, path::Path, process::Stdio};
 use tokio::{
+    fs::File,
     io::{self, AsyncReadExt, AsyncWriteExt},
     process::{ChildStderr, Command},
 };
 
+pub(crate) const HEADER_BYTES: usize = 16;
 const PDF_DIAGNOSTIC_BYTES: u64 = 4 * 1024;
 const PDF_PASSWORD_ERROR: &[u8] = b"Command Line Error: Incorrect password";
 
@@ -34,6 +36,25 @@ impl Failure {
 pub(crate) struct Output {
     pub(crate) bytes: Vec<u8>,
     pub(crate) truncated: bool,
+}
+
+pub(crate) async fn read_header(path: &Path, expected_size: u64) -> Result<Vec<u8>, Failure> {
+    let file = File::open(path)
+        .await
+        .map_err(|_| Failure::StorageUnavailable)?;
+    let metadata = file
+        .metadata()
+        .await
+        .map_err(|_| Failure::StorageUnavailable)?;
+    if metadata.len() != expected_size {
+        return Err(Failure::StorageUnavailable);
+    }
+    let mut header = Vec::with_capacity(HEADER_BYTES);
+    file.take(HEADER_BYTES as u64)
+        .read_to_end(&mut header)
+        .await
+        .map_err(|_| Failure::StorageUnavailable)?;
+    Ok(header)
 }
 
 pub(crate) fn command(executable: &Path) -> Command {

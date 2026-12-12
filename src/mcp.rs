@@ -471,7 +471,7 @@ impl CmsTools {
         )
         .await
         .map_err(tool_error)?;
-        Ok(Json(result.into_asset()))
+        Ok(Json(result.into_inner()))
     }
 
     #[tool(
@@ -496,7 +496,7 @@ impl CmsTools {
             &input.idempotency_key,
         )
         .await
-        .map(|outcome| Json(outcome.into_asset()))
+        .map(|outcome| Json(outcome.into_inner()))
         .map_err(tool_error)
     }
 
@@ -775,7 +775,7 @@ impl CmsTools {
         )
         .await
         .map_err(tool_error)?;
-        Ok(Json(outcome.into_item()))
+        Ok(Json(outcome.into_inner()))
     }
 
     #[tool(

@@ -1,7 +1,6 @@
 use crate::{
     extraction::Status,
     ids::{AssetId, CmsId, OcrClaimId},
-    media::HEADER_BYTES,
     processing::{self, Failure, decode_text, read_output},
     storage::Storage,
 };
@@ -13,7 +12,6 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use tokio::{fs::File, io::AsyncReadExt};
 
 const MAX_SOURCE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_SOURCE_PIXELS: usize = 32_000_000;
@@ -160,23 +158,7 @@ impl OcrWorker {
             .map_err(|_| Failure::StorageUnavailable)?;
         let path = std::path::absolute(Storage::file_path(directory, claim.asset_id))
             .map_err(|_| Failure::StorageUnavailable)?;
-        let file = File::open(&path)
-            .await
-            .map_err(|_| Failure::StorageUnavailable)?;
-        if file
-            .metadata()
-            .await
-            .map_err(|_| Failure::StorageUnavailable)?
-            .len()
-            != claim.size_bytes as u64
-        {
-            return Err(Failure::StorageUnavailable);
-        }
-        let mut header = Vec::new();
-        file.take(HEADER_BYTES as u64)
-            .read_to_end(&mut header)
-            .await
-            .map_err(|_| Failure::StorageUnavailable)?;
+        let header = processing::read_header(&path, claim.size_bytes as u64).await?;
         let is_pdf = header.starts_with(b"%PDF-");
         if !supports_header(&header) {
             return Ok(None);

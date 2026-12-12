@@ -3,8 +3,9 @@ use crate::{
     assets::Status,
     audio, extraction,
     ids::{AssetId, CmsId, ScanClaimId},
-    media::{Container, HEADER_BYTES},
+    media::Container,
     ocr,
+    processing::HEADER_BYTES,
     storage::Storage,
     thumbnails, video,
 };

@@ -64,13 +64,141 @@ paths:
   /v1/auth/logout:
     post:
       operationId: endPersonalSession
-      summary: Invalidate both tokens for the session
+      summary: End the session and remove its child profile if this is a paired device
       security: []
       requestBody: { $ref: '#/components/requestBodies/RefreshToken' }
       responses:
         '204': { description: No session accepts this refresh token. }
         '400': { $ref: '#/components/responses/Error' }
         '404': { description: Apple sign-in is disabled. }
+  /v1/device/pairing:
+    post:
+      operationId: startDevicePairing
+      summary: Request a ten-minute code and a private device secret
+      security: []
+      responses:
+        '200':
+          description: Show only the code to a trusted adult. Keep the device secret in memory.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code, device_secret, expires_at]
+                properties:
+                  code: { type: string, pattern: '^[a-f0-9]{12}$' }
+                  device_secret: { type: string, pattern: '^[a-f0-9]{64}$' }
+                  expires_at: { type: string, format: date-time }
+        '429': { $ref: '#/components/responses/Error' }
+  /v1/household/{membership}/pairings:
+    parameters:
+      - { $ref: '#/components/parameters/Membership' }
+    post:
+      operationId: approveChildDevice
+      summary: Approve a device as an adult in this household
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [code, child_name]
+              properties:
+                code: { type: string, pattern: '^[a-f0-9]{12}$' }
+                child_name: { $ref: '#/components/schemas/HouseholdName' }
+      responses:
+        '204': { description: Pending approval is now cancellable as a child invitation. }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { description: Invalid, expired or previously approved code. }
+  /v1/device/approval:
+    post:
+      operationId: checkDeviceApproval
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [device_secret]
+              properties:
+                device_secret: { type: string, pattern: '^[a-f0-9]{64}$' }
+      responses:
+        '204': { description: Waiting for adult approval. }
+        '200':
+          description: Confirm the household and child names before claiming.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, household_name, child_name]
+                properties:
+                  id: { type: string, format: uuid }
+                  household_name: { type: string }
+                  child_name: { type: string }
+        '403': { $ref: '#/components/responses/Error' }
+  /v1/device/claim:
+    post:
+      operationId: claimChildDevice
+      summary: Exchange an approved pairing once for a child device session
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [device_secret, approval_id]
+              properties:
+                device_secret: { type: string, pattern: '^[a-f0-9]{64}$' }
+                approval_id: { type: string, format: uuid }
+      responses:
+        '200': { $ref: '#/components/responses/PersonalSession' }
+        '403': { $ref: '#/components/responses/Error' }
+  /v1/device/household:
+    get:
+      operationId: getDeviceHousehold
+      security: [{ deviceToken: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/Household' }
+        '401': { $ref: '#/components/responses/Error' }
+  /v1/device/household/{membership}/planner:
+    parameters:
+      - { $ref: '#/components/parameters/Membership' }
+    get:
+      operationId: getDevicePlanner
+      security: [{ deviceToken: [] }]
+      summary: Read the shared planner as a current member
+      responses:
+        '200': { $ref: '#/components/responses/HouseholdPlanner' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+    put:
+      operationId: reviseDevicePlanner
+      security: [{ deviceToken: [] }]
+      summary: Replace the current planner at a known revision
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [expected_revision, planner]
+              properties:
+                expected_revision: { type: integer, format: int64, minimum: 0 }
+                planner: { type: object }
+      responses:
+        '200': { $ref: '#/components/responses/HouseholdPlanner' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '413': { $ref: '#/components/responses/Error' }
   /v1/account:
     delete:
       operationId: deletePersonalAccount
@@ -1578,6 +1706,10 @@ components:
     Cursor: { in: query, name: cursor, schema: { type: string, format: uuid } }
     Limit: { in: query, name: limit, schema: { type: integer, minimum: 1, maximum: 100, default: 50 } }
   securitySchemes:
+    deviceToken:
+      type: http
+      scheme: bearer
+      description: Household-only child device token.
     workspaceToken:
       type: http
       scheme: bearer
@@ -1633,7 +1765,7 @@ components:
               revision: { type: integer, format: int64, minimum: 0 }
               planner: { type: [object, 'null'] }
     PersonalSession:
-      description: Store the new token pair securely. The refresh deadline is absolute.
+      description: Store the new token pair securely. The refresh deadline is absolute. For device sessions user_id is the membership ID and conveys no CMS access.
       content:
         application/json:
           schema:

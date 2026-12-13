@@ -1,3 +1,5 @@
+pub(crate) mod devices;
+
 use crate::{credentials::Principal, error::Error, ids::UserId};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -151,7 +153,11 @@ async fn describe(tx: &mut Transaction<'_, Postgres>, access: Access) -> Result<
         sqlx::query_as(
             "SELECT i.id, i.role, i.expires_at FROM household_invitations i
                         JOIN household_members m ON m.id = i.issuer_id
-                        WHERE m.household_id = $1 AND i.expires_at > now() ORDER BY i.id",
+                        WHERE m.household_id = $1 AND i.expires_at > now()
+             UNION ALL
+             SELECT p.id, 'child'::household_role, p.expires_at FROM household_pairings p
+                        JOIN household_members m ON m.id = p.issuer_id
+                        WHERE m.household_id = $1 AND p.expires_at > now() ORDER BY id",
         )
         .bind(access.id)
         .fetch_all(&mut **tx)
@@ -309,8 +315,18 @@ pub(crate) async fn cancel(
     .bind(access.id)
     .execute(&mut *tx)
     .await?;
-    if removed.rows_affected() != 1 {
-        return Err(Error::NotFound);
+    if removed.rows_affected() == 0 {
+        let cancelled = sqlx::query(
+            "DELETE FROM household_pairings p USING household_members m
+             WHERE p.id = $1 AND p.issuer_id = m.id AND m.household_id = $2",
+        )
+        .bind(invite)
+        .bind(access.id)
+        .execute(&mut *tx)
+        .await?;
+        if cancelled.rows_affected() == 0 {
+            return Err(Error::NotFound);
+        }
     }
     tx.commit().await?;
     Ok(())
@@ -345,7 +361,15 @@ pub(crate) async fn planner(
     membership: Uuid,
     edit: Option<Edit>,
 ) -> Result<Planner, Error> {
-    let (mut tx, access) = scoped(pool, actor, membership).await?;
+    let (tx, access) = scoped(pool, actor, membership).await?;
+    shared_planner(tx, access, edit).await
+}
+
+async fn shared_planner(
+    mut tx: Transaction<'_, Postgres>,
+    access: Access,
+    edit: Option<Edit>,
+) -> Result<Planner, Error> {
     let planner = match edit {
         None => {
             sqlx::query_as("SELECT revision, planner FROM households WHERE id = $1")
@@ -385,7 +409,7 @@ async fn departure(
     if access.role == Role::Adult {
         let children_only: bool = sqlx::query_scalar(
             "SELECT count(*) > 0 AND bool_and(role = 'child') FROM household_members
-             WHERE household_id = $1 AND user_id <> $2",
+             WHERE household_id = $1 AND user_id IS DISTINCT FROM $2",
         )
         .bind(access.id)
         .bind(user)

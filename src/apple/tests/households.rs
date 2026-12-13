@@ -258,3 +258,304 @@ async fn deletion_preserves_other_members_and_requires_an_adult_for_children() -
     );
     Ok(())
 }
+
+impl App {
+    fn device(&self, path: &str) -> RequestBuilder {
+        self.client.post(format!("{}/device/{path}", self.base))
+    }
+
+    fn approve(&self, adult: &Value, family: &Value, challenge: &Value) -> RequestBuilder {
+        self.household(
+            adult,
+            Method::POST,
+            &format!("/{}/pairings", member(family)),
+        )
+        .json(&json!({"code":challenge["code"],"child_name":"Sam"}))
+    }
+
+    fn preview(&self, challenge: &Value) -> RequestBuilder {
+        self.device("approval")
+            .json(&json!({"device_secret":challenge["device_secret"]}))
+    }
+
+    fn claim(&self, challenge: &Value, approval: &Value) -> RequestBuilder {
+        self.device("claim")
+            .json(&json!({"device_secret":challenge["device_secret"],"approval_id":approval["id"]}))
+    }
+
+    fn rotate(&self, session: &Value) -> RequestBuilder {
+        self.client
+            .post(format!("{}/auth/refresh", self.base))
+            .json(&json!({"refresh_token":session["refresh_token"]}))
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database and OpenSSL"]
+async fn paired_child_can_only_sync_its_own_household_until_revoked() -> anyhow::Result<()> {
+    let app = App::start().await?;
+    let adult = app.session("alex").await?;
+    let family = app.create_family(&adult).await?;
+    let challenge = app.device("pairing").send().await?.error_for_status()?;
+    assert_eq!(challenge.headers()["cache-control"], "no-store");
+    let challenge: Value = challenge.json().await?;
+    assert_eq!(
+        app.preview(&challenge).send().await?.status(),
+        StatusCode::NO_CONTENT
+    );
+    app.approve(&adult, &family, &challenge)
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(
+        app.approve(&adult, &family, &challenge)
+            .send()
+            .await?
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let approval: Value = app
+        .preview(&challenge)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(approval["household_name"], "Family");
+    assert_eq!(approval["child_name"], "Sam");
+    let wrong = json!({"device_secret":challenge["code"]});
+    assert_eq!(
+        app.claim(&wrong, &approval).send().await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    let (a, b) = tokio::try_join!(
+        app.claim(&challenge, &approval).send(),
+        app.claim(&challenge, &approval).send()
+    )?;
+    let (winner, loser) = if a.status() == StatusCode::OK {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    assert_eq!(loser.status(), StatusCode::FORBIDDEN);
+    let session: Value = winner.error_for_status()?.json().await?;
+    let lookup = |s: &Value| {
+        app.client
+            .get(format!("{}/device/household", app.base))
+            .bearer_auth(access(s))
+    };
+    let child: Value = lookup(&session)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(child["id"], family["id"]);
+    assert_eq!(child["membership_id"], session["user_id"]);
+    assert_eq!(child["invitations"], json!([]));
+    assert!(
+        child["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == session["user_id"] && m["role"] == "child" && m["name"] == "Sam")
+    );
+    assert_eq!(
+        app.items(&session).await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        app.approve(&session, &child, &challenge)
+            .send()
+            .await?
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        app.household(&session, Method::POST, "")
+            .send()
+            .await?
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        app.client
+            .delete(format!("{}/account", app.base))
+            .bearer_auth(access(&session))
+            .send()
+            .await?
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let write = |id: &str| {
+        app.client
+            .put(format!("{}/device/household/{id}/planner", app.base))
+            .bearer_auth(access(&session))
+            .json(&json!({"expected_revision":0,"planner":{"tasks":["Milk"]}}))
+    };
+    assert_eq!(
+        write(member(&family)).send().await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    write(member(&child)).send().await?.error_for_status()?;
+    assert_eq!(
+        write(member(&child)).send().await?.status(),
+        StatusCode::CONFLICT
+    );
+    let read: Value = app
+        .household(
+            &adult,
+            Method::GET,
+            &format!("/{}/planner", member(&family)),
+        )
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(read["planner"]["tasks"][0], "Milk");
+    let fresh: Value = app
+        .rotate(&session)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(
+        lookup(&session).send().await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        app.rotate(&session).send().await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    lookup(&fresh).send().await?.error_for_status()?;
+    let delete = app
+        .client
+        .delete(format!("{}/account", app.base))
+        .bearer_auth(access(&adult))
+        .json(&json!({"authorization_code":"unavailable"}));
+    assert_eq!(delete.send().await?.status(), StatusCode::CONFLICT);
+    app.household(
+        &adult,
+        Method::DELETE,
+        &format!("/{}/members/{}", member(&family), member(&child)),
+    )
+    .send()
+    .await?
+    .error_for_status()?;
+    assert_eq!(
+        lookup(&fresh).send().await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        app.rotate(&fresh).send().await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database and OpenSSL"]
+async fn approvals_require_an_adult_and_stop_working_on_expiry_or_cancellation()
+-> anyhow::Result<()> {
+    let app = App::start().await?;
+    let adult = app.session("alex").await?;
+    let family = app.create_family(&adult).await?;
+    let child = app.session("sam").await?;
+    let joined: Value = app
+        .join_family(&child, &app.invitation(&adult, &family, "child").await?)
+        .send()
+        .await?
+        .json()
+        .await?;
+    let start = || app.device("pairing").send();
+    let challenge: Value = start().await?.json().await?;
+    assert_eq!(
+        app.approve(&child, &joined, &challenge)
+            .send()
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    app.approve(&adult, &family, &challenge)
+        .send()
+        .await?
+        .error_for_status()?;
+    let approval: Value = app.preview(&challenge).send().await?.json().await?;
+    let pending: Value = app
+        .household(&adult, Method::GET, "")
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(pending["invitations"][0]["id"], approval["id"]);
+    app.household(
+        &adult,
+        Method::DELETE,
+        &format!(
+            "/{}/invitations/{}",
+            member(&family),
+            approval["id"].as_str().unwrap()
+        ),
+    )
+    .send()
+    .await?
+    .error_for_status()?;
+    assert_eq!(
+        app.claim(&challenge, &approval).send().await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    let next: Value = start().await?.json().await?;
+    app.approve(&adult, &family, &next)
+        .send()
+        .await?
+        .error_for_status()?;
+    let approval: Value = app.preview(&next).send().await?.json().await?;
+    sqlx::query("UPDATE household_pairings SET expires_at=now()")
+        .execute(&app.pool)
+        .await?;
+    assert_eq!(
+        app.claim(&next, &approval).send().await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database and OpenSSL"]
+async fn device_logout_removes_only_the_paired_child() -> anyhow::Result<()> {
+    let app = App::start().await?;
+    let adult = app.session("alex").await?;
+    let family = app.create_family(&adult).await?;
+    let challenge: Value = app.device("pairing").send().await?.json().await?;
+    app.approve(&adult, &family, &challenge)
+        .send()
+        .await?
+        .error_for_status()?;
+    let approval: Value = app.preview(&challenge).send().await?.json().await?;
+    let session: Value = app
+        .claim(&challenge, &approval)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    app.client
+        .post(format!("{}/auth/logout", app.base))
+        .json(&json!({"refresh_token":session["refresh_token"]}))
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(
+        app.rotate(&session).send().await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let remaining: Value = app
+        .household(&adult, Method::GET, "")
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(remaining, family);
+    Ok(())
+}

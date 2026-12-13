@@ -1,3 +1,4 @@
+mod devices;
 mod households;
 
 use crate::{
@@ -198,7 +199,7 @@ pub fn router_with_sign_in(
         )
         .merge(protected);
     if apple.is_some() {
-        app = app.merge(
+        app = app.merge(devices::routes()).merge(
             Router::new()
                 .route("/v1/auth/apple", post(apple_sign_in))
                 .route("/v1/auth/refresh", post(refresh_session))
@@ -1210,6 +1211,7 @@ impl IntoResponse for Error {
             Self::RangeNotSatisfiable(_) => StatusCode::RANGE_NOT_SATISFIABLE,
             Self::UploadBody => StatusCode::BAD_REQUEST,
             Self::UploadTimeout => StatusCode::REQUEST_TIMEOUT,
+            Self::PairingBusy => StatusCode::TOO_MANY_REQUESTS,
             Self::UploadBusy | Self::StorageUnavailable | Self::IdentityProviderUnavailable => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
@@ -1308,11 +1310,21 @@ async fn refresh_session(
     Extension(apple): Extension<AppleSignIn>,
     body: Result<Json<personal::Refresh>, JsonRejection>,
 ) -> Result<Json<personal::Session>, Error> {
-    apple
-        .accounts()
-        .refresh(&pool, body.map_err(json_error)?.0)
+    let input = body.map_err(json_error)?.0;
+    let accounts = apple.accounts();
+    if input
+        .refresh_token
+        .starts_with(crate::households::devices::REFRESH_PREFIX)
+    {
+        return crate::households::devices::refresh(
+            &pool,
+            &accounts.client_id,
+            &input.refresh_token,
+        )
         .await
-        .map(Json)
+        .map(Json);
+    }
+    accounts.refresh(&pool, input).await.map(Json)
 }
 
 async fn sign_out(
@@ -1320,10 +1332,17 @@ async fn sign_out(
     Extension(apple): Extension<AppleSignIn>,
     body: Result<Json<personal::Refresh>, JsonRejection>,
 ) -> Result<StatusCode, Error> {
-    apple
-        .accounts()
-        .sign_out(&pool, body.map_err(json_error)?.0)
-        .await?;
+    let input = body.map_err(json_error)?.0;
+    let accounts = apple.accounts();
+    if input
+        .refresh_token
+        .starts_with(crate::households::devices::REFRESH_PREFIX)
+    {
+        crate::households::devices::logout(&pool, &accounts.client_id, &input.refresh_token)
+            .await?;
+    } else {
+        accounts.sign_out(&pool, input).await?;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

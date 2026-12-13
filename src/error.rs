@@ -36,6 +36,8 @@ pub(crate) enum Error {
     UploadTimeout,
     #[error("too many upload chunks in progress")]
     UploadBusy,
+    #[error("too many pending pairing requests")]
+    PairingBusy,
     #[error("storage location is unavailable")]
     StorageUnavailable,
     #[error("storage location has insufficient space")]
@@ -87,6 +89,7 @@ impl Error {
             Self::UploadOffset(_) => "upload_offset",
             Self::UploadBody => "invalid_upload_body",
             Self::UploadTimeout => "upload_timeout",
+            Self::PairingBusy => "pairing_busy",
             Self::UploadBusy => "upload_busy",
             Self::StorageUnavailable => "storage_unavailable",
             Self::StorageFull => "storage_full",

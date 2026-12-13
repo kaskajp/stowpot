@@ -16,16 +16,16 @@ const REFRESH_PREFIX: &str = "stowpot_refresh_";
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Refresh {
-    refresh_token: String,
+    pub(crate) refresh_token: String,
 }
 
 #[derive(Serialize)]
 pub(crate) struct Session {
-    user_id: UserId,
-    access_token: String,
-    refresh_token: String,
-    expires_at: DateTime<Utc>,
-    refresh_until: DateTime<Utc>,
+    pub(crate) user_id: UserId,
+    pub(crate) access_token: String,
+    pub(crate) refresh_token: String,
+    pub(crate) expires_at: DateTime<Utc>,
+    pub(crate) refresh_until: DateTime<Utc>,
 }
 
 pub(crate) struct PersonalAccounts {
@@ -272,11 +272,11 @@ async fn consume_nonce(tx: &mut Transaction<'_, Postgres>, nonce: &str) -> Resul
     Ok(())
 }
 
-fn digest(secret: &str) -> Vec<u8> {
+pub(crate) fn digest(secret: &str) -> Vec<u8> {
     Sha256::digest(secret.as_bytes()).to_vec()
 }
 
-fn secret(prefix: &str) -> Result<String, Error> {
+pub(crate) fn secret(prefix: &str) -> Result<String, Error> {
     let mut random = [0; 32];
     getrandom::fill(&mut random).map_err(|_| Error::Entropy)?;
     Ok(format!("{prefix}{}", hex::encode(random)))

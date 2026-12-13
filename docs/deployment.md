@@ -429,3 +429,14 @@ The split gate used the normal worker settings, a resumed 403-file import, two p
 On each route, all 405 assets finished with zero failures, 125 OCR results and five videos. The workers claimed 125 OCR jobs, five audio jobs and five video jobs. Extraction and thumbnails each claimed 405 jobs, yielding 945 claims in total across these five workers. The prior normal-priority fixtures had one OCR, audio and video claim per imported asset. Processing finished 33.5 seconds after the origin import and 34.1 seconds after the public import.
 
 All four p99 readings passed their limits. Origin p95 was close to the latest normal-priority baseline of 67.3/67.0 ms for REST/MCP. Public p95 was higher than the 62.6/64.3 ms baseline. This run verified the queue savings and did not verify a search latency improvement. Both routes still exceeded their p95 limits. The fixtures were archived and the API was ready after the benchmark.
+
+## Child device pairing
+
+Migration 25 adds pairing to Apple-enabled instances. A child needs no Apple account or CMS workspace. Rate limit POST /v1/device/pairing at the proxy. The database holds at most 4096 outstanding requests. Issuing another code clears expired requests.
+
+1. The device requests a code from POST /v1/device/pairing. Display the 12 hex digits in groups of four. Keep the separate device secret private and in memory.
+2. Within ten minutes, a signed-in adult sends the lowercase code without spaces and a child display name to POST /v1/household/{membership}/pairings. The pending approval appears as a cancellable child invitation.
+3. POST the device secret to /v1/device/approval. A 204 means pending. On 200 confirm the displayed household and child names, then POST the secret and approval ID to /v1/device/claim. Only one claim can succeed.
+4. Save the returned token pair securely. Use /v1/device/household and /v1/device/household/{membership}/planner for the roster and revision-checked planner. No other household, account or CMS permissions are granted. Device sessions use the existing refresh and logout endpoints with 15-minute access and a fixed 30-day refresh deadline.
+
+Each claim creates one child membership. Removing the member or signing out ends device access and removes the profile. A disconnected device may retain offline data. After expiration or lost credentials, revoke the old profile and pair again. Before deleting the last adult account, remove child profiles or add another adult.

@@ -20,6 +20,10 @@ pub(super) fn routes() -> Router<PgPool> {
         .route("/v1/household/join", post(join))
         .route("/v1/household/{membership}/invitations", post(invite))
         .route(
+            "/v1/household/{membership}/pairings",
+            post(super::devices::approve),
+        )
+        .route(
             "/v1/household/{membership}/invitations/{id}",
             delete(cancel),
         )

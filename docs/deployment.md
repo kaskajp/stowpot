@@ -18,6 +18,37 @@ In Coolify, use the Docker Compose build strategy and assign an HTTPS domain to 
 
 Set `STOWPOT_PUBLIC_URL` to the external HTTPS origin for MCP host validation. The Caddy override defaults it to `https://${STOWPOT_DOMAIN}`. If you use an existing proxy, forward requests to the loopback port from a host proxy or to `stowpot:8080` from the Compose network. Preserve `Host`, `Authorization`, the MCP request headers and the standard range headers. Leave request and response streaming enabled. Disable proxy access logs that include media-grant paths when grants are enabled.
 
+## Personal workspaces with Sign in with Apple
+
+For a website, leave Apple settings empty. Bootstrap, existing tokens, invited OAuth users and shared content continue to use the default workspace. An upgrade from a single CMS marks its workspace as the default. Upgrade all API and worker processes before enabling registration.
+
+For one native Apple app, enable Sign in with Apple for the app identifier and configure the API service over HTTPS. Set these variables on the server only.
+
+| Variable | Value |
+| --- | --- |
+| `STOWPOT_PUBLIC_URL` | External HTTPS origin |
+| `STOWPOT_APPLE_CLIENT_ID` | Native app bundle ID used as the Apple identity token audience |
+| `STOWPOT_APPLE_CLIENT_SECRET` | Signed Apple client-secret JWT for that client ID. Rotate it before expiry and restart the API. Stowpot uses it to exchange a fresh authorization code and revoke access during account deletion. |
+| `STOWPOT_PERSONAL_QUOTA_BYTES` | Optional positive upload allowance assigned to each new personal workspace. For example, `1073741824` allows 1 GiB. Empty means unlimited. |
+
+The client ID enables registration for anyone with a verified identity for that app. Missing HTTPS configuration or a missing secret prevents startup when enabled. Leave the client ID empty to disable all personal session routes and bearer access. This preserves stored accounts. Changing the client ID changes the identity namespace. Keep the signing key and client secret off the phone. See [Apple token validation](https://developer.apple.com/documentation/signinwithapplerestapi/generate-and-validate-tokens).
+
+### Native client flow
+
+1. Generate 32 cryptographically random bytes and encode them as a 64-character hexadecimal string, `raw_nonce`. Set the native authorization request's `nonce` to lowercase hex SHA-256 of the UTF-8 bytes of that string. Use new random bytes for every attempt.
+2. Within five minutes, POST JSON with `identity_token` (the UTF-8 Apple identity JWT) and `raw_nonce` to `/v1/auth/apple`. Stowpot verifies the signature against Apple's keys, issuer, audience, freshness, expiry and nonce. It accepts a nonce once. The verified issuer, client ID and subject identify one personal workspace, independent of email. A returning user gets the same content on every device.
+3. Save the returned `refresh_token` in Keychain. Use `access_token` as the bearer credential for the normal REST or MCP requests. With the Swift SDK, construct `StowpotClient(baseURL: origin, token: accessToken)`. The server chooses the workspace. Personal sessions allow content and type editing within it and have no administrative permissions.
+4. Before `expires_at` (up to 15 minutes), POST `{"refresh_token":"…"}` to `/v1/auth/refresh`. Serialize refreshes. Replace both credentials together because the old pair stops working immediately. Sign in again after `refresh_until` (30 days from sign-in), if a refresh response is lost, or if refresh returns 401.
+5. On logout, POST the latest refresh token in the same JSON shape to `/v1/auth/logout`. Clear local credentials. Follow [Apple's credential state guidance](https://developer.apple.com/documentation/signinwithapple/verifying-a-user) on app launch and changes to the signed-in Apple account. Stowpot does not receive Apple's account-change notifications.
+
+### Deletion and operational limits
+
+For [account deletion](https://developer.apple.com/documentation/technotes/tn3194-handling-account-deletions-and-revoking-tokens-for-sign-in-with-apple), confirm the user's intent in the app and request fresh Apple authorization. Send `DELETE /v1/account` with the Stowpot bearer token and JSON `{"authorization_code":"…"}` using the UTF-8 Apple authorization code. Stowpot checks the subject returned by Apple's code exchange against the session owner before revoking the Apple grant. If Apple rejects the code or revocation fails, obtain a fresh code and retry. A 202 response disables all sessions and queues removal. Keep the existing `purge` worker running. It removes originals and derivatives before erasing the workspace, revisions and identity. New sign-ins are blocked until removal finishes. A later sign-in creates an empty workspace.
+
+Each file and replacement reserves its declared original size until permanent purge, including incomplete uploads and trash. HTTP 507 with `quota_exceeded` means the reservation would exceed the personal allowance. The default workspace has no personal allowance. Derivatives, processing time and database content share host resources. Set filesystem budgets, proxy rate limits and worker resource limits before opening registration to the public.
+
+Isolation is enforced by workspace-scoped API queries. Database and host operators have instance-wide access. Backups contain all workspaces, including session digests. Apply a backup expiry policy and reconcile deletions and revocations before restoring traffic.
+
 ## Remote MCP authentication
 
 Local bearer credentials work with compatible REST and MCP clients over HTTPS. For OAuth clients, configure an issuer and set `STOWPOT_PUBLIC_URL`, `STOWPOT_OAUTH_ISSUER` and `STOWPOT_OAUTH_JWKS_URL`. Stowpot exposes OAuth protected-resource metadata at `/.well-known/oauth-protected-resource/mcp`. The external issuer supplies discovery, client setup and authorization.

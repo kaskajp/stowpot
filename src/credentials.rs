@@ -74,9 +74,10 @@ pub async fn bootstrap(pool: &PgPool, name: &str) -> anyhow::Result<IssuedToken>
         .bind(name)
         .execute(&mut *transaction)
         .await?;
-    let workspace_id: CmsId = sqlx::query_scalar("SELECT id FROM workspaces FOR UPDATE")
-        .fetch_one(&mut *transaction)
-        .await?;
+    let workspace_id: CmsId =
+        sqlx::query_scalar("SELECT id FROM workspaces WHERE is_default FOR UPDATE")
+            .fetch_one(&mut *transaction)
+            .await?;
     let has_admin: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM users WHERE workspace_id = $1 AND role = 'admin')",
     )
@@ -110,7 +111,7 @@ pub(crate) async fn issue_for_user(
     scope: Scope,
 ) -> Result<IssuedToken, Error> {
     principal.require_admin()?;
-    let issued = issue(pool, user_id, scope, Some(principal.user_id)).await?;
+    let issued = issue(pool, user_id, scope, Some(principal)).await?;
     tracing::info!(actor_id = %principal.user_id, %user_id, token_id = %issued.token_id, "credential issued");
     Ok(issued)
 }
@@ -119,15 +120,18 @@ async fn issue(
     pool: &PgPool,
     user_id: UserId,
     scope: Scope,
-    actor: Option<UserId>,
+    actor: Option<Principal>,
 ) -> Result<IssuedToken, Error> {
     let mut transaction = pool.begin().await?;
-    let (workspace_id, role, active): (CmsId, Role, bool) =
-        sqlx::query_as("SELECT workspace_id, role, active FROM users WHERE id = $1 FOR UPDATE")
-            .bind(user_id)
-            .fetch_optional(&mut *transaction)
-            .await?
-            .ok_or(Error::UserNotFound)?;
+    let (workspace_id, role, active): (CmsId, Role, bool) = sqlx::query_as(
+        "SELECT workspace_id, role, active FROM users
+             WHERE id = $1 AND ($2::uuid IS NULL OR workspace_id = $2) FOR UPDATE",
+    )
+    .bind(user_id)
+    .bind(actor.map(|p| p.workspace_id))
+    .fetch_optional(&mut *transaction)
+    .await?
+    .ok_or(Error::UserNotFound)?;
     if !active {
         return Err(Error::Conflict(
             "cannot issue a credential for a disabled user",
@@ -142,7 +146,7 @@ async fn issue(
     crate::lifecycle::audit(
         &mut transaction,
         workspace_id,
-        actor,
+        actor.map(|p| p.user_id),
         "credential_issued",
         issued.token_id.into(),
     )
@@ -165,26 +169,29 @@ pub(crate) async fn revoke_as_admin(
     token_id: TokenId,
 ) -> Result<(), Error> {
     principal.require_admin()?;
-    if !revoke(pool, token_id, Some(principal.user_id)).await? {
+    if !revoke(pool, token_id, Some(principal)).await? {
         return Err(Error::TokenNotFound);
     }
     tracing::info!(actor_id = %principal.user_id, %token_id, "credential revoked");
     Ok(())
 }
 
-async fn revoke(pool: &PgPool, token_id: TokenId, actor: Option<UserId>) -> Result<bool, Error> {
+async fn revoke(pool: &PgPool, token_id: TokenId, actor: Option<Principal>) -> Result<bool, Error> {
     let mut transaction = pool.begin().await?;
     let workspace: Option<CmsId> = sqlx::query_scalar(
-        "UPDATE api_tokens SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL RETURNING workspace_id",
+        "UPDATE api_tokens SET revoked_at = now()
+         WHERE id = $1 AND revoked_at IS NULL AND ($2::uuid IS NULL OR workspace_id = $2)
+         RETURNING workspace_id",
     )
     .bind(token_id)
+    .bind(actor.map(|p| p.workspace_id))
     .fetch_optional(&mut *transaction)
     .await?;
     if let Some(workspace) = workspace {
         crate::lifecycle::audit(
             &mut transaction,
             workspace,
-            actor,
+            actor.map(|p| p.user_id),
             "credential_revoked",
             token_id.into(),
         )

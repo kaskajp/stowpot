@@ -2,6 +2,7 @@ use anyhow::{Context, ensure};
 use clap::{Parser, Subcommand};
 use std::{io::Write, net::SocketAddr, path::PathBuf, time::Duration};
 use stowpot::{
+    apple::AppleSignIn,
     audio::AudioTranscoder,
     connect_database, credentials,
     extraction::Extractor,
@@ -10,7 +11,7 @@ use stowpot::{
     lifecycle,
     oauth::OAuth,
     ocr::{OcrConfig, OcrWorker},
-    router_with_options,
+    router_with_sign_in,
     scan::Scanner,
     storage::Storage,
     thumbnails::Thumbnailer,
@@ -183,18 +184,20 @@ async fn main() -> anyhow::Result<()> {
             let storage = Storage::from_env()?;
             let public_url = public_url()?;
             let oauth = OAuth::from_env(public_url.as_ref())?;
+            let apple = AppleSignIn::from_env(public_url.as_ref())?;
             let listener = tokio::net::TcpListener::bind(cli.listen)
                 .await
                 .context("could not bind HTTP listener")?;
             tracing::info!(address = %listener.local_addr()?, "Stowpot listening");
             axum::serve(
                 listener,
-                router_with_options(
+                router_with_sign_in(
                     pool,
                     storage,
                     cli.enable_media_grants,
                     oauth,
                     public_url.as_ref(),
+                    apple,
                 ),
             )
             .with_graceful_shutdown(shutdown())

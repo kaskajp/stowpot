@@ -25,6 +25,73 @@ paths:
           content:
             application/yaml:
               schema: { type: string }
+  /v1/auth/apple:
+    post:
+      operationId: signInWithApple
+      summary: Start a personal session and create the workspace on first sign-in
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [identity_token, raw_nonce]
+              properties:
+                identity_token: { type: string, description: Native Apple identity JWT issued within five minutes. }
+                raw_nonce:
+                  type: string
+                  pattern: '^[a-fA-F0-9]{64}$'
+                  description: Random single-use hex string whose UTF-8 SHA-256 digest in lowercase hex was sent as the Apple nonce.
+      responses:
+        '200': { $ref: '#/components/responses/PersonalSession' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { description: Apple sign-in is disabled. }
+        '503': { $ref: '#/components/responses/Error' }
+  /v1/auth/refresh:
+    post:
+      operationId: refreshPersonalSession
+      summary: Replace both tokens without extending the session lifetime
+      security: []
+      requestBody: { $ref: '#/components/requestBodies/RefreshToken' }
+      responses:
+        '200': { $ref: '#/components/responses/PersonalSession' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { description: Apple sign-in is disabled. }
+  /v1/auth/logout:
+    post:
+      operationId: endPersonalSession
+      summary: Invalidate both tokens for the session
+      security: []
+      requestBody: { $ref: '#/components/requestBodies/RefreshToken' }
+      responses:
+        '204': { description: No session accepts this refresh token. }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { description: Apple sign-in is disabled. }
+  /v1/account:
+    delete:
+      operationId: deletePersonalAccount
+      summary: Revoke Apple access and queue permanent deletion of the personal workspace
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [authorization_code]
+              properties:
+                authorization_code: { type: string, description: Fresh Apple authorization code from the same account. }
+      responses:
+        '202': { description: Sessions disabled and workspace scheduled for purge. }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { description: Apple sign-in is disabled. }
+        '503': { $ref: '#/components/responses/Error' }
   /v1/metrics:
     get:
       operationId: getMetrics
@@ -283,6 +350,7 @@ paths:
         '409': { $ref: '#/components/responses/Error' }
         '413': { $ref: '#/components/responses/Error' }
         '415': { $ref: '#/components/responses/Error' }
+        '507': { $ref: '#/components/responses/Error' }
   /v1/imports/{id}:
     parameters:
       - { $ref: '#/components/parameters/ResourceId' }
@@ -514,6 +582,7 @@ paths:
         '403': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
         '409': { $ref: '#/components/responses/Error' }
+        '507': { $ref: '#/components/responses/Error' }
   /v1/assets/{id}/public-link:
     parameters:
       - { $ref: '#/components/parameters/ResourceId' }
@@ -1368,7 +1437,31 @@ components:
     workspaceToken:
       type: http
       scheme: bearer
+  requestBodies:
+    RefreshToken:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            required: [refresh_token]
+            properties:
+              refresh_token: { type: string }
   responses:
+    PersonalSession:
+      description: Store the new token pair securely. The refresh deadline is absolute.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [user_id, access_token, refresh_token, expires_at, refresh_until]
+            properties:
+              user_id: { type: string, format: uuid }
+              access_token: { type: string }
+              refresh_token: { type: string }
+              expires_at: { type: string, format: date-time }
+              refresh_until: { type: string, format: date-time }
     MediaGrantPreflight:
       description: CORS preflight for a media grant when grants are enabled.
       headers:

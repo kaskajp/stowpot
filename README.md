@@ -1,6 +1,6 @@
 # Stowpot
 
-Stowpot is a self-hosted CMS with REST and MCP interfaces. Each installation has one shared CMS. Capture notes and JSON, search and tag items, or apply a content type with validated fields. Each edit creates a revision.
+Stowpot is a self-hosted CMS with REST and MCP interfaces. By default, everyone on an installation shares one workspace. [Optional Sign in with Apple](docs/deployment.md#personal-workspaces-with-sign-in-with-apple) gives each mobile app user a private workspace on the same instance. Capture notes and JSON, search and tag items, or apply a content type with validated fields. Each edit creates a revision.
 
 ## Run locally
 
@@ -11,13 +11,13 @@ docker compose --profile workers up --build -d --wait --wait-timeout 300
 docker compose run --rm stowpot bootstrap Home
 ```
 
-Save the returned administrator token securely. Bootstrap initializes one CMS per database. Issue a separate integration credential with `docker compose run --rm stowpot issue-token USER_ID --scope read`. Revoke it with `docker compose run --rm stowpot revoke-token TOKEN_ID`.
+Save the returned administrator token securely. Bootstrap initializes the default workspace. Issue a separate integration credential with `docker compose run --rm stowpot issue-token USER_ID --scope read`. Revoke it with `docker compose run --rm stowpot revoke-token TOKEN_ID`.
 
 The service binds to localhost by default and accepts bearer tokens for local REST and MCP. The workers scan quarantined uploads and generate their derivatives. For HTTPS, upgrades and encrypted backups, see the [deployment guide](docs/deployment.md).
 
 To run from source against an existing PostgreSQL database, set `DATABASE_URL` or the standard `PGHOST`, `PGDATABASE`, `PGUSER`, and `PGPASSWORD` variables. With Rust 1.94 or later, use `cargo run --locked -- bootstrap Home` and `cargo run --locked -- serve`. The process applies migrations at startup.
 
-An upgrade of a database with one existing CMS preserves its item IDs and token permissions. Run bootstrap once after upgrading to create the first administrator. If a database already has several workspaces, give each workspace its own database before upgrading.
+An upgrade of a database with one existing CMS preserves its item IDs and token permissions. Run bootstrap once after upgrading to create the first administrator. If a legacy database predating the single-CMS migration already has several workspaces, give each workspace its own database before upgrading.
 
 ### Connect from T3 Code
 
@@ -36,7 +36,7 @@ In a fresh session in that project, ask T3 Code to list items using `stowpot-loc
 
 ## Manage access
 
-All active users can read shared items and content types. Admins grant item editing and content-type management independently. A new regular user starts with read access. Using an administrator credential, create a user at `POST /v1/users` with `{"name":"Alex","role":"user"}` and issue a credential at `POST /v1/users/{id}/tokens`.
+Active users can read shared items and content types in their own workspace. Admins grant item editing and content-type management independently. A new regular user starts with read access. Using an administrator credential, create a user at `POST /v1/users` with `{"name":"Alex","role":"user"}` and issue a credential at `POST /v1/users/{id}/tokens`.
 
 Use `PUT /v1/users/{id}/access` to set the user's status and permissions. This is the request for an editor who may edit items and read type definitions.
 
@@ -254,7 +254,7 @@ cargo test --locked
 Set `STOWPOT_TEST_DATABASE_URL` to a disposable PostgreSQL database to run the transport and persistence integration tests. They create test schemas and credentials and apply the database migrations. Media tests also use local libvips, ExifTool, Poppler, Tesseract with the English model, and FFmpeg.
 
 ```sh
-cargo test --locked --test transport -- --ignored
+cargo test --locked -- --ignored
 ```
 
 `stowpot serve` writes structured logs to stdout. Set `RUST_LOG=stowpot=debug,info` to include request completion timings. With a running instance and a read token in `STOWPOT_TOKEN`, run the benchmark to emit JSON latency percentiles and throughput.

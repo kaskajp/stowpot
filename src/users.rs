@@ -29,7 +29,7 @@ impl Permissions {
         edit_items: false,
         manage_content_types: false,
     };
-    const ADMIN: Self = Self {
+    const ALL: Self = Self {
         edit_items: true,
         manage_content_types: true,
     };
@@ -69,7 +69,21 @@ pub(crate) async fn bootstrap_admin(
         workspace_id,
         "Administrator",
         Role::Admin,
-        Permissions::ADMIN,
+        Permissions::ALL,
+    )
+    .await
+}
+
+pub(crate) async fn personal_user(
+    transaction: &mut Transaction<'_, Postgres>,
+    workspace_id: CmsId,
+) -> Result<User, Error> {
+    insert(
+        &mut **transaction,
+        workspace_id,
+        "Owner",
+        Role::User,
+        Permissions::ALL,
     )
     .await
 }
@@ -87,7 +101,7 @@ pub(crate) async fn create(
         ));
     }
     let permissions = match (input.role, input.permissions) {
-        (Role::Admin, None) => Permissions::ADMIN,
+        (Role::Admin, None) => Permissions::ALL,
         (Role::Admin, Some(_)) => {
             return Err(Error::Invalid("administrator permissions are fixed"));
         }

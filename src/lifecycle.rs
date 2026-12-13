@@ -313,6 +313,12 @@ struct PurgeClaim {
 }
 
 pub async fn purge_one(pool: &PgPool, storage: &Storage) -> anyhow::Result<bool> {
+    if sqlx::query_scalar("SELECT purge_personal_account()")
+        .fetch_one(pool)
+        .await?
+    {
+        return Ok(true);
+    }
     let claim: Option<PurgeClaim> = sqlx::query_as(
         "WITH next AS (
              SELECT a.workspace_id, a.id FROM assets a

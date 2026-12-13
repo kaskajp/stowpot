@@ -1,3 +1,7 @@
+#[path = "fixtures/identity.rs"]
+mod identity;
+use identity::{TestIssuer, isolated_database};
+
 #[path = "transport/image_enrichment.rs"]
 mod image_enrichment;
 
@@ -89,6 +93,38 @@ impl TestServer {
 
     async fn bootstrap(&self) -> anyhow::Result<credentials::IssuedToken> {
         credentials::bootstrap(&self.pool, "Transport test").await
+    }
+
+    async fn legacy_admin(&self) -> anyhow::Result<credentials::IssuedToken> {
+        let workspace = Uuid::now_v7();
+        let user = Uuid::now_v7();
+        let token_id = Uuid::now_v7();
+        let token = format!(
+            "stowpot_{}{}",
+            Uuid::new_v4().simple(),
+            Uuid::new_v4().simple()
+        );
+        sqlx::query("INSERT INTO workspaces (id, name) VALUES ($1, 'Legacy')")
+            .bind(workspace)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query(
+            "INSERT INTO users (workspace_id, id, name, role, edit_items, manage_content_types)
+                     VALUES ($1, $2, 'Administrator', 'admin', true, true)",
+        )
+        .bind(workspace)
+        .bind(user)
+        .execute(&self.pool)
+        .await?;
+        sqlx::query("INSERT INTO api_tokens (workspace_id, user_id, id, digest, can_write, can_manage_types, can_administer)
+                     VALUES ($1, $2, $3, $4, true, true, true)")
+            .bind(workspace).bind(user).bind(token_id).bind(Sha256::digest(token.as_bytes()).to_vec())
+            .execute(&self.pool).await?;
+        Ok(credentials::IssuedToken {
+            user_id: user.into(),
+            token_id: token_id.into(),
+            token,
+        })
     }
 
     async fn create_user(&self, admin: &str) -> anyhow::Result<Value> {
@@ -720,22 +756,6 @@ async fn classification_pins_schema_and_preserves_earlier_item_revisions() -> an
     assert_eq!(detached["result"]["structuredContent"]["revision"], 5);
     assert!(detached["result"]["structuredContent"]["content_type"].is_null());
     Ok(())
-}
-
-async fn isolated_database() -> anyhow::Result<reqwest::Url> {
-    let url = std::env::var("STOWPOT_TEST_DATABASE_URL")?;
-    let pool = sqlx::PgPool::connect(&url).await?;
-    let schema = format!("test_{}", Uuid::new_v4().simple());
-    sqlx::QueryBuilder::<sqlx::Postgres>::new("CREATE SCHEMA ")
-        .push(&schema)
-        .build()
-        .execute(&pool)
-        .await?;
-    pool.close().await;
-    let mut url = reqwest::Url::parse(&url)?;
-    url.query_pairs_mut()
-        .append_pair("options[search_path]", &schema);
-    Ok(url)
 }
 
 #[tokio::test]
@@ -2014,7 +2034,7 @@ async fn upgrading_backfills_each_existing_search_document() -> anyhow::Result<(
     let old = sqlx::PgPool::connect(url.as_str()).await?;
     sqlx::migrate!().run_to(15, &old).await?;
     let server = TestServer::with_pool(old.clone()).await?;
-    let admin = server.bootstrap().await?;
+    let admin = server.legacy_admin().await?;
     let item = server
         .create_json(
             &admin.token,
@@ -2064,7 +2084,7 @@ async fn upgrading_queues_previously_cleared_files_for_extraction() -> anyhow::R
     let old = sqlx::PgPool::connect(url.as_str()).await?;
     sqlx::migrate!().run_to(7, &old).await?;
     let server = TestServer::with_pool(old.clone()).await?;
-    let admin = server.bootstrap().await?;
+    let admin = server.legacy_admin().await?;
     let cms: Uuid = sqlx::query_scalar("SELECT id FROM workspaces")
         .fetch_one(&old)
         .await?;
@@ -2244,7 +2264,7 @@ async fn upgrading_retries_only_previously_unsupported_docx() -> anyhow::Result<
     let old = sqlx::PgPool::connect(url.as_str()).await?;
     sqlx::migrate!().run_to(20, &old).await?;
     let server = TestServer::with_pool(old.clone()).await?;
-    let admin = server.bootstrap().await?;
+    let admin = server.legacy_admin().await?;
     let item = server
         .create_json(
             &admin.token,
@@ -3917,14 +3937,10 @@ async fn mcp_accepts_the_configured_public_host_and_rejects_other_hosts_and_orig
 }
 
 async fn signed_oauth_fixture(
-    key: &std::path::Path,
+    issuer: &TestIssuer,
     subject: &str,
     audience: &str,
 ) -> anyhow::Result<String> {
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    use std::process::Stdio;
-
-    let header = json!({"alg":"RS256","kid":"fixture"});
     let claims = json!({
         "iss":"https://issuer.example/realm",
         "aud":audience,
@@ -3932,83 +3948,18 @@ async fn signed_oauth_fixture(
         "exp":chrono::Utc::now().timestamp() + 300,
         "scope":"stowpot.read stowpot.write stowpot.manage_types"
     });
-    let head = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header)?);
-    let claims = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims)?);
-    let payload = format!("{head}.{claims}");
-    let mut openssl = tokio::process::Command::new("openssl")
-        .args(["dgst", "-sha256", "-sign"])
-        .arg(key)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()?;
-    openssl
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(payload.as_bytes())
-        .await?;
-    let signature = openssl.wait_with_output().await?;
-    anyhow::ensure!(signature.status.success(), "test token signature failed");
-    Ok(format!(
-        "{payload}.{}",
-        URL_SAFE_NO_PAD.encode(signature.stdout)
-    ))
+    issuer.sign(claims).await
 }
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database and OpenSSL"]
 async fn oauth_invitation_binds_a_valid_issuer_identity_and_live_user_permissions()
 -> anyhow::Result<()> {
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    let temp = tempfile::tempdir()?;
-    let key = temp.path().join("test.pem");
-    let generated = tokio::process::Command::new("openssl")
-        .args([
-            "genpkey",
-            "-algorithm",
-            "RSA",
-            "-pkeyopt",
-            "rsa_keygen_bits:2048",
-            "-out",
-        ])
-        .arg(&key)
-        .output()
-        .await?;
-    anyhow::ensure!(
-        generated.status.success(),
-        "OpenSSL could not create the disposable issuer key"
-    );
-    let modulus = tokio::process::Command::new("openssl")
-        .args(["rsa", "-noout", "-modulus", "-in"])
-        .arg(&key)
-        .output()
-        .await?;
-    anyhow::ensure!(
-        modulus.status.success(),
-        "OpenSSL could not read the public modulus"
-    );
-    let modulus = std::str::from_utf8(&modulus.stdout)?
-        .trim()
-        .strip_prefix("Modulus=")
-        .unwrap();
-    let jwks = json!({"keys":[{
-        "kty":"RSA","use":"sig","alg":"RS256","kid":"fixture",
-        "n":URL_SAFE_NO_PAD.encode(hex::decode(modulus)?),"e":"AQAB"
-    }]});
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let jwks_url = format!("http://{}/jwks", listener.local_addr()?);
-    let app = axum::Router::new().route(
-        "/jwks",
-        axum::routing::get(move || {
-            let jwks = jwks.clone();
-            async move { axum::Json(jwks) }
-        }),
-    );
-    let issuer = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let issuer = TestIssuer::start().await?;
     let oauth = OAuth::new(
         "https://issuer.example/realm".into(),
         "https://cms.example",
-        &jwks_url,
+        &issuer.jwks_url,
     )?;
     let url = isolated_database().await?;
     let server = TestServer::with_options(
@@ -4046,8 +3997,8 @@ async fn oauth_invitation_binds_a_valid_issuer_identity_and_live_user_permission
         discovery["authorization_servers"][0],
         "https://issuer.example/realm"
     );
-    let token = signed_oauth_fixture(&key, "account-001", "https://cms.example/mcp").await?;
-    let wrong = signed_oauth_fixture(&key, "account-001", "https://wrong.example/mcp").await?;
+    let token = signed_oauth_fixture(&issuer, "account-001", "https://cms.example/mcp").await?;
+    let wrong = signed_oauth_fixture(&issuer, "account-001", "https://wrong.example/mcp").await?;
     let missing = server
         .request(Method::GET, "/v1/items", &token)
         .send()
@@ -4119,7 +4070,6 @@ async fn oauth_invitation_binds_a_valid_issuer_identity_and_live_user_permission
             .status(),
         StatusCode::FORBIDDEN
     );
-    issuer.abort();
     Ok(())
 }
 
@@ -4210,5 +4160,164 @@ async fn worker_completion_metrics_survive_purge_and_api_restart() -> anyhow::Re
             "{queue=\"scan\",outcome=\"ready\"} 1",
         ]
     );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database"]
+async fn default_installation_has_no_public_registration_or_personal_sessions() -> anyhow::Result<()>
+{
+    let server = TestServer::start().await?;
+    let admin = server.bootstrap().await?;
+    for path in ["/v1/auth/apple", "/v1/auth/refresh", "/v1/auth/logout"] {
+        let response = server
+            .client
+            .post(format!("{}{path}", server.url))
+            .json(&json!({}))
+            .send()
+            .await?;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+    assert_eq!(
+        server
+            .request(Method::DELETE, "/v1/account", &admin.token)
+            .send()
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database"]
+async fn workspace_credentials_isolate_items_files_search_and_administration() -> anyhow::Result<()>
+{
+    let server = TestServer::start().await?;
+    let workspace = Uuid::now_v7();
+    let user = Uuid::now_v7();
+    sqlx::query("INSERT INTO workspaces (id,name,is_default) VALUES ($1,'Personal',false)")
+        .bind(workspace)
+        .execute(&server.pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO users (id,workspace_id,name,role,edit_items,manage_content_types)
+                 VALUES ($1,$2,'Owner','user',true,true)",
+    )
+    .bind(user)
+    .bind(workspace)
+    .execute(&server.pool)
+    .await?;
+    let owner = credentials::issue_token(
+        &server.pool,
+        user.into(),
+        credentials::Scope::WriteAndManageTypes,
+    )
+    .await?;
+    let admin = server.bootstrap().await?;
+    assert!(server.bootstrap().await.is_err());
+    let item = server
+        .create_json(&owner.token, "shared-key", &note("Secret", "vaultword"))
+        .await?;
+    let website = server
+        .create_json(&admin.token, "shared-key", &note("Public", "website"))
+        .await?;
+    assert_ne!(item["id"], website["id"]);
+    let asset = server
+        .upload(&owner.token, &item["id"], "personal.txt", b"private bytes")
+        .await?;
+    server.scan_clean().await?;
+    let id = item["id"].as_str().unwrap();
+    let file = asset["id"].as_str().unwrap();
+    let item_path = format!("/v1/items/{id}");
+    let file_path = format!("/v1/assets/{file}");
+    for path in [
+        item_path.clone(),
+        format!("{item_path}?revision=1"),
+        file_path.clone(),
+        format!("{file_path}/content"),
+        format!("{file_path}/revisions"),
+        format!("{file_path}/extraction"),
+        format!("/v1/users/{user}"),
+    ] {
+        assert_eq!(
+            server
+                .request(Method::GET, &path, &admin.token)
+                .send()
+                .await?
+                .status(),
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
+    assert_eq!(
+        server
+            .request(Method::POST, &format!("{item_path}/archive"), &admin.token)
+            .send()
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        server
+            .request(Method::DELETE, &file_path, &admin.token)
+            .send()
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let search = "/v1/items?q=vaultword";
+    assert_eq!(
+        server.get_json(&owner.token, search).await?["items"][0]["id"],
+        item["id"]
+    );
+    assert_eq!(
+        server.get_json(&admin.token, search).await?["items"],
+        json!([])
+    );
+    let found = server
+        .tool(&admin.token, "list_items", json!({"q":"vaultword"}))
+        .await?;
+    assert_eq!(found["result"]["structuredContent"]["items"], json!([]));
+    let denied = server
+        .tool(&admin.token, "get_item", json!({"id":item["id"]}))
+        .await?;
+    assert_eq!(
+        denied["result"]["structuredContent"]["error"]["code"],
+        "not_found"
+    );
+    assert_eq!(
+        server
+            .request(
+                Method::POST,
+                &format!("/v1/users/{user}/tokens"),
+                &admin.token
+            )
+            .json(&json!({"scope":"write"}))
+            .send()
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        server
+            .request(
+                Method::DELETE,
+                &format!("/v1/tokens/{}", owner.token_id),
+                &admin.token
+            )
+            .send()
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let bytes = server
+        .request(Method::GET, &format!("{file_path}/content"), &owner.token)
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes()
+        .await?;
+    assert_eq!(&bytes[..], b"private bytes");
     Ok(())
 }

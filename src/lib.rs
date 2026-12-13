@@ -1,3 +1,4 @@
+pub mod apple;
 mod asset_revisions;
 mod assets;
 pub mod audio;
@@ -19,6 +20,7 @@ mod metrics;
 pub mod oauth;
 pub mod ocr;
 mod pagination;
+mod personal;
 mod processing;
 mod public_assets;
 pub mod scan;
@@ -32,7 +34,7 @@ use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use std::time::Duration;
 
-pub use web::{router, router_with_media_grants, router_with_options};
+pub use web::{router, router_with_media_grants, router_with_options, router_with_sign_in};
 
 pub async fn connect_database(database_url: Option<&str>) -> anyhow::Result<PgPool> {
     let max_connections = match std::env::var("STOWPOT_DB_MAX_CONNECTIONS") {

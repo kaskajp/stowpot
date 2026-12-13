@@ -40,14 +40,16 @@ pub(crate) enum Error {
     StorageUnavailable,
     #[error("storage location has insufficient space")]
     StorageFull,
-    #[error("OAuth signing keys are unavailable")]
+    #[error("personal workspace storage quota exceeded")]
+    QuotaExceeded,
+    #[error("identity provider is unavailable")]
     IdentityProviderUnavailable,
     #[error("stored bytes disagree with the committed upload offset")]
     StorageInconsistent,
     #[error("storage operation failed")]
     Storage(#[from] std::io::Error),
     #[error("database operation failed")]
-    Database(#[from] sqlx::Error),
+    Database(#[source] sqlx::Error),
     #[error("could not encode item content")]
     Serialization(#[from] serde_json::Error),
     #[error("could not generate a credential")]
@@ -88,6 +90,7 @@ impl Error {
             Self::UploadBusy => "upload_busy",
             Self::StorageUnavailable => "storage_unavailable",
             Self::StorageFull => "storage_full",
+            Self::QuotaExceeded => "quota_exceeded",
             Self::IdentityProviderUnavailable => "identity_provider_unavailable",
             Self::StorageInconsistent | Self::Storage(_) => "storage_error",
             Self::Database(_) | Self::Serialization(_) | Self::Entropy => "internal_error",
@@ -110,5 +113,14 @@ impl Error {
             }
             _ => {}
         }
+    }
+}
+
+impl From<sqlx::Error> for Error {
+    fn from(error: sqlx::Error) -> Self {
+        if error.as_database_error().and_then(|e| e.code()).as_deref() == Some("SP507") {
+            return Self::QuotaExceeded;
+        }
+        Self::Database(error)
     }
 }

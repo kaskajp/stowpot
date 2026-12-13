@@ -33,8 +33,12 @@ pub struct OAuth(Arc<Provider>);
 struct Provider {
     issuer: String,
     resource: String,
-    jwks_url: Url,
     challenge: HeaderValue,
+    verifier: JwtVerifier,
+}
+
+pub(crate) struct JwtVerifier {
+    jwks_url: Url,
     client: Client,
     keys: Mutex<Option<CachedKeys>>,
 }
@@ -80,18 +84,11 @@ impl OAuth {
         let challenge = HeaderValue::from_str(&format!(
             "Bearer resource_metadata=\"{base}/.well-known/oauth-protected-resource\""
         ))?;
-        let client = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .timeout(Duration::from_secs(5))
-            .build()?;
         Ok(Self(Arc::new(Provider {
             issuer,
             resource,
-            jwks_url,
+            verifier: JwtVerifier::new(jwks_url)?,
             challenge,
-            client,
-            keys: Mutex::new(None),
         })))
     }
 
@@ -119,81 +116,15 @@ impl OAuth {
         if !scheme.eq_ignore_ascii_case("bearer") || token.len() > 16 * 1024 {
             return Err(Error::Unauthenticated);
         }
-        let header = decode_header(token).map_err(|_| Error::Unauthenticated)?;
-        let kid = header
-            .kid
-            .as_deref()
-            .filter(|kid| !kid.is_empty() && kid.len() <= 255)
-            .ok_or(Error::Unauthenticated)?;
-        if header.alg != Algorithm::RS256 {
-            return Err(Error::Unauthenticated);
-        }
-        let key = self.key(kid).await?;
-        let mut validation = Validation::new(Algorithm::RS256);
-        validation.leeway = 5;
-        validation.validate_nbf = true;
-        validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
-        validation.set_issuer(&[&self.0.issuer]);
-        validation.set_audience(&[&self.0.resource]);
-        let claims = decode::<Claims>(token, &key, &validation)
-            .map_err(|_| Error::Unauthenticated)?
-            .claims;
+        let claims: Claims = self
+            .0
+            .verifier
+            .verify(token, &self.0.issuer, &self.0.resource)
+            .await?;
         if !valid_subject(&claims.sub) || !claims.has_scope(READ) {
             return Err(Error::Unauthenticated);
         }
         Ok(claims)
-    }
-
-    async fn key(&self, kid: &str) -> Result<DecodingKey, Error> {
-        let mut keys = self.0.keys.lock().await;
-        let refresh = keys.as_ref().is_none_or(|keys| {
-            let age = keys.fetched_at.elapsed();
-            age >= JWKS_REFRESH || (age >= KEY_RETRY && keys.set.find(kid).is_none())
-        });
-        if refresh {
-            let response = self
-                .0
-                .client
-                .get(self.0.jwks_url.clone())
-                .send()
-                .await
-                .and_then(reqwest::Response::error_for_status)
-                .map_err(|_| Error::IdentityProviderUnavailable)?;
-            let set: JwkSet = response
-                .json()
-                .await
-                .map_err(|_| Error::IdentityProviderUnavailable)?;
-            *keys = Some(CachedKeys {
-                set,
-                fetched_at: Instant::now(),
-            });
-        }
-        let jwk = keys
-            .as_ref()
-            .and_then(|keys| keys.set.find(kid))
-            .ok_or(Error::Unauthenticated)?;
-        if jwk
-            .common
-            .public_key_use
-            .as_ref()
-            .is_some_and(|usage| *usage != PublicKeyUse::Signature)
-            || jwk
-                .common
-                .key_algorithm
-                .is_some_and(|algorithm| algorithm != KeyAlgorithm::RS256)
-            || jwk
-                .common
-                .key_operations
-                .as_ref()
-                .is_some_and(|operations| !operations.contains(&KeyOperations::Verify))
-            || !matches!(
-                jwk.algorithm,
-                jsonwebtoken::jwk::AlgorithmParameters::RSA(_)
-            )
-        {
-            return Err(Error::Unauthenticated);
-        }
-        DecodingKey::from_jwk(jwk).map_err(|_| Error::Unauthenticated)
     }
 
     pub(crate) async fn authenticate(
@@ -355,7 +286,7 @@ pub(crate) async fn invite(
     })
 }
 
-fn valid_subject(subject: &str) -> bool {
+pub(crate) fn valid_subject(subject: &str) -> bool {
     !subject.is_empty()
         && subject.len() <= 255
         && subject.bytes().all(|byte| byte.is_ascii_graphic())
@@ -375,4 +306,102 @@ fn checked_url(value: &str, allow_loopback_http: bool) -> anyhow::Result<Url> {
         "OAuth URLs require HTTPS and must omit credentials, queries and fragments"
     );
     Ok(url)
+}
+
+impl JwtVerifier {
+    pub(crate) fn new(jwks_url: Url) -> anyhow::Result<Self> {
+        let client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()?;
+        Ok(Self {
+            client,
+            jwks_url,
+            keys: Mutex::new(None),
+        })
+    }
+
+    pub(crate) fn client(&self) -> &Client {
+        &self.client
+    }
+
+    pub(crate) async fn verify<T: serde::de::DeserializeOwned>(
+        &self,
+        token: &str,
+        issuer: &str,
+        audience: &str,
+    ) -> Result<T, Error> {
+        let header = decode_header(token).map_err(|_| Error::Unauthenticated)?;
+        let kid = header
+            .kid
+            .as_deref()
+            .filter(|kid| !kid.is_empty() && kid.len() <= 255)
+            .ok_or(Error::Unauthenticated)?;
+        if header.alg != Algorithm::RS256 {
+            return Err(Error::Unauthenticated);
+        }
+        let key = self.key(kid).await?;
+        let mut validation = Validation::new(Algorithm::RS256);
+        validation.leeway = 5;
+        validation.validate_nbf = true;
+        validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
+        validation.set_issuer(&[issuer]);
+        validation.set_audience(&[audience]);
+        let claims = decode::<T>(token, &key, &validation)
+            .map_err(|_| Error::Unauthenticated)?
+            .claims;
+        Ok(claims)
+    }
+
+    async fn key(&self, kid: &str) -> Result<DecodingKey, Error> {
+        let mut keys = self.keys.lock().await;
+        let refresh = keys.as_ref().is_none_or(|keys| {
+            let age = keys.fetched_at.elapsed();
+            age >= JWKS_REFRESH || (age >= KEY_RETRY && keys.set.find(kid).is_none())
+        });
+        if refresh {
+            let response = self
+                .client
+                .get(self.jwks_url.clone())
+                .send()
+                .await
+                .and_then(reqwest::Response::error_for_status)
+                .map_err(|_| Error::IdentityProviderUnavailable)?;
+            let set: JwkSet = response
+                .json()
+                .await
+                .map_err(|_| Error::IdentityProviderUnavailable)?;
+            *keys = Some(CachedKeys {
+                set,
+                fetched_at: Instant::now(),
+            });
+        }
+        let jwk = keys
+            .as_ref()
+            .and_then(|keys| keys.set.find(kid))
+            .ok_or(Error::Unauthenticated)?;
+        if jwk
+            .common
+            .public_key_use
+            .as_ref()
+            .is_some_and(|usage| *usage != PublicKeyUse::Signature)
+            || jwk
+                .common
+                .key_algorithm
+                .is_some_and(|algorithm| algorithm != KeyAlgorithm::RS256)
+            || jwk
+                .common
+                .key_operations
+                .as_ref()
+                .is_some_and(|operations| !operations.contains(&KeyOperations::Verify))
+            || !matches!(
+                jwk.algorithm,
+                jsonwebtoken::jwk::AlgorithmParameters::RSA(_)
+            )
+        {
+            return Err(Error::Unauthenticated);
+        }
+        DecodingKey::from_jwk(jwk).map_err(|_| Error::Unauthenticated)
+    }
 }

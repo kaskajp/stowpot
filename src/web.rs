@@ -1,4 +1,5 @@
 use crate::{
+    apple::{self, AppleSignIn},
     asset_revisions,
     assets::{self, Asset, AssetInput, UploadChunk},
     audio::{self, Audio},
@@ -20,6 +21,7 @@ use crate::{
     metrics::{self, HttpMetrics},
     oauth::{self, OAuth},
     pagination::{Page, PageQuery},
+    personal,
     public_assets::{self, PublicLink},
     storage::{Locations, Storage, UploadClass},
     thumbnails::{self, Thumbnail},
@@ -67,6 +69,17 @@ pub fn router_with_options(
     oauth: Option<OAuth>,
     public_url: Option<&reqwest::Url>,
 ) -> Router {
+    router_with_sign_in(pool, storage, media_grants, oauth, public_url, None)
+}
+
+pub fn router_with_sign_in(
+    pool: PgPool,
+    storage: Storage,
+    media_grants: bool,
+    oauth: Option<OAuth>,
+    public_url: Option<&reqwest::Url>,
+    apple: Option<AppleSignIn>,
+) -> Router {
     let mcp_pool = pool.clone();
     let mcp_storage = storage.clone();
     let mut config = StreamableHttpServerConfig::default()
@@ -89,7 +102,7 @@ pub fn router_with_options(
         config,
     );
 
-    let protected = Router::new()
+    let mut protected = Router::new()
         .route("/v1/metrics", get(get_metrics))
         .route("/v1/audit-events", get(list_audit))
         .route("/v1/items", get(list_items).post(create_item))
@@ -160,7 +173,11 @@ pub fn router_with_options(
             post(issue_oauth_invitation),
         )
         .route("/v1/tokens/{id}", delete(revoke_token))
-        .route_service("/mcp", mcp)
+        .route_service("/mcp", mcp);
+    if apple.is_some() {
+        protected = protected.route("/v1/account", delete(delete_account));
+    }
+    let protected = protected
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
         .route_layer(middleware::from_fn_with_state(pool.clone(), authenticate));
 
@@ -176,6 +193,16 @@ pub fn router_with_options(
                 .layer(middleware::from_fn(shared_media_response)),
         )
         .merge(protected);
+    if apple.is_some() {
+        app = app.merge(
+            Router::new()
+                .route("/v1/auth/apple", post(apple_sign_in))
+                .route("/v1/auth/refresh", post(refresh_session))
+                .route("/v1/auth/logout", post(sign_out))
+                .layer(DefaultBodyLimit::max(24 * 1024))
+                .layer(middleware::from_fn(no_store)),
+        );
+    }
     if oauth.is_some() {
         app = app
             .route("/.well-known/oauth-protected-resource", get(oauth_metadata))
@@ -205,6 +232,9 @@ pub fn router_with_options(
                 )
                 .layer(middleware::from_fn(shared_media_response)),
         );
+    }
+    if let Some(provider) = apple {
+        app = app.layer(Extension(provider));
     }
     app.layer(Extension(MediaGrantsEnabled(media_grants)))
         .layer(Extension(oauth))
@@ -394,6 +424,7 @@ async fn granted_video_part(
 async fn authenticate(
     State(pool): State<PgPool>,
     Extension(oauth): Extension<Option<OAuth>>,
+    apple: Option<Extension<AppleSignIn>>,
     mut request: Request,
     next: Next,
 ) -> Response {
@@ -401,11 +432,19 @@ async fn authenticate(
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok());
-    let local = header
+    let bearer = header
         .and_then(|value| value.split_once(' '))
-        .is_some_and(|(_, token)| token.starts_with("stowpot_"));
-    let authentication = match oauth.as_ref() {
-        Some(oauth) if !local && header.is_some() => oauth.authenticate(&pool, header).await,
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .map(|(_, token)| token);
+    let authentication = match (bearer, apple, oauth.as_ref()) {
+        (Some(token), Some(Extension(provider)), _)
+            if token.starts_with(personal::ACCESS_PREFIX) =>
+        {
+            provider.accounts().authenticate(&pool, token).await
+        }
+        (Some(token), _, Some(oauth)) if !token.starts_with("stowpot_") => {
+            oauth.authenticate(&pool, header).await
+        }
         _ => credentials::authenticate(&pool, header).await,
     };
     let mut response = match authentication {
@@ -1170,7 +1209,7 @@ impl IntoResponse for Error {
             Self::UploadBusy | Self::StorageUnavailable | Self::IdentityProviderUnavailable => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
-            Self::StorageFull => StatusCode::INSUFFICIENT_STORAGE,
+            Self::StorageFull | Self::QuotaExceeded => StatusCode::INSUFFICIENT_STORAGE,
             Self::StorageInconsistent | Self::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
             Self::Database(_) | Self::Serialization(_) | Self::Entropy => {
                 StatusCode::INTERNAL_SERVER_ERROR
@@ -1238,4 +1277,60 @@ async fn redeem_oauth_invitation(
         header::HeaderValue::from_static("no-store"),
     );
     Ok(response)
+}
+
+async fn no_store(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+async fn apple_sign_in(
+    State(pool): State<PgPool>,
+    Extension(apple): Extension<AppleSignIn>,
+    body: Result<Json<apple::SignIn>, JsonRejection>,
+) -> Result<Json<personal::Session>, Error> {
+    apple
+        .sign_in(&pool, body.map_err(json_error)?.0)
+        .await
+        .map(Json)
+}
+
+async fn refresh_session(
+    State(pool): State<PgPool>,
+    Extension(apple): Extension<AppleSignIn>,
+    body: Result<Json<personal::Refresh>, JsonRejection>,
+) -> Result<Json<personal::Session>, Error> {
+    apple
+        .accounts()
+        .refresh(&pool, body.map_err(json_error)?.0)
+        .await
+        .map(Json)
+}
+
+async fn sign_out(
+    State(pool): State<PgPool>,
+    Extension(apple): Extension<AppleSignIn>,
+    body: Result<Json<personal::Refresh>, JsonRejection>,
+) -> Result<StatusCode, Error> {
+    apple
+        .accounts()
+        .sign_out(&pool, body.map_err(json_error)?.0)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn delete_account(
+    State(pool): State<PgPool>,
+    Extension(apple): Extension<AppleSignIn>,
+    Extension(principal): Extension<Principal>,
+    body: Result<Json<apple::DeleteAccount>, JsonRejection>,
+) -> Result<StatusCode, Error> {
+    apple
+        .delete_account(&pool, principal, body.map_err(json_error)?.0)
+        .await?;
+    Ok(StatusCode::ACCEPTED)
 }

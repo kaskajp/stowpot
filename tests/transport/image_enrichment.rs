@@ -91,7 +91,7 @@ async fn image_enrichment_is_reviewable_searchable_and_bound_to_asset_revisions(
     let pool = sqlx::PgPool::connect(url.as_str()).await?;
     sqlx::migrate!().run_to(21, &pool).await?;
     let server = TestServer::with_pool(pool).await?;
-    let admin = server.bootstrap().await?;
+    let admin = server.legacy_admin().await?;
     let reader =
         credentials::issue_token(&server.pool, admin.user_id, credentials::Scope::Read).await?;
     let bytes = tokio::fs::read(image_fixture(&server, 1024, 600, "png").await?).await?;

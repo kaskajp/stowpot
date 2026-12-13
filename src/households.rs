@@ -1,4 +1,5 @@
 pub(crate) mod devices;
+pub(crate) mod notifications;
 
 use crate::{credentials::Principal, error::Error, ids::UserId};
 use chrono::{DateTime, Utc};

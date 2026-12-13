@@ -781,3 +781,113 @@ async fn planner_wait_observes_commits_across_devices_and_checks_membership() ->
     );
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database and OpenSSL"]
+async fn notification_choices_belong_only_to_the_authenticated_membership() -> anyhow::Result<()> {
+    let app = App::start().await?;
+    let adult = app.session("parent").await?;
+    let family = app.create_family(&adult).await?;
+    let challenge = app.device("pairing").send().await?.json().await?;
+    app.approve(&adult, &family, &challenge)
+        .send()
+        .await?
+        .error_for_status()?;
+    let approval = app.preview(&challenge).send().await?.json().await?;
+    let child: Value = app
+        .claim(&challenge, &approval)
+        .send()
+        .await?
+        .json()
+        .await?;
+    let child_id = child["user_id"].as_str().unwrap();
+    let route = |id: &str| format!("/{id}/notifications");
+    let own = route(member(&family));
+    let paired = |method, id: &str| {
+        app.client
+            .request(
+                method,
+                format!("{}/device/household{}", app.base, route(id)),
+            )
+            .bearer_auth(access(&child))
+    };
+    let disable = json!({"kind":"homework","enabled":false});
+    for method in [Method::GET, Method::PUT] {
+        assert_eq!(
+            app.household(&adult, method.clone(), &route(child_id))
+                .json(&disable)
+                .send()
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            paired(method, member(&family))
+                .json(&disable)
+                .send()
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    paired(Method::PUT, child_id)
+        .json(&disable)
+        .send()
+        .await?
+        .error_for_status()?;
+    let prefs: Value = paired(Method::GET, child_id)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(prefs["homework"], false);
+    let prefs: Value = app
+        .household(&adult, Method::PUT, &own)
+        .json(&json!({"kind":"chore","enabled":false}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(prefs["homework"], true);
+    assert_eq!(prefs["chore"], false);
+    let second_session = app.session("parent").await?;
+    let changed: Value = app
+        .household(&second_session, Method::PUT, &own)
+        .json(&disable)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(
+        changed,
+        json!({"chore":false,"homework":false,"reminder":true,"todo":true})
+    );
+    let planner: Value = app
+        .household(
+            &adult,
+            Method::GET,
+            &format!("/{}/planner", member(&family)),
+        )
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(planner["revision"], 0);
+    app.household(
+        &adult,
+        Method::DELETE,
+        &format!("/{}/members/{child_id}", member(&family)),
+    )
+    .send()
+    .await?
+    .error_for_status()?;
+    assert_eq!(
+        paired(Method::GET, child_id).send().await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    Ok(())
+}

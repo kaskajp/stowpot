@@ -452,3 +452,9 @@ Adult device tokens can manage invitations, pair devices and revoke other member
 An authenticated member can wait at `GET /v1/household/{membership}/planner/changes/{revision}`. Paired devices use the same path under `/v1/device/household`. A different revision returns immediately. Otherwise the server waits up to nine seconds without holding a database connection. Set the proxy response timeout above that interval.
 
 Each API process wakes its own waiting readers after a successful write. Clients of another replica learn about the write at the next revision check. The response carries only the current revision. Read the planner through the normal membership checks and continue to send the expected revision on writes.
+
+## Private household notification settings
+
+Migration 27 adds per-membership choices. Use the same access token and membership as the planner at `/v1/household/{membership}/notifications` or `/v1/device/household/{membership}/notifications`. GET returns `{"todo":true,"reminder":true,"homework":true,"chore":true}` for a new member. PUT one change such as `{"kind":"homework","enabled":false}` and read the complete updated settings in the response.
+
+Each member can read and change only their own settings. Removing the membership deletes them. Settings do not advance the shared planner revision. Clients refresh them separately and schedule alerts on the device. The API sends no push notifications.

@@ -1,6 +1,7 @@
 use super::{Principal, json_error};
 use crate::{
     error::Error,
+    households::notifications::{Change, Preferences, preferences},
     households::{self, Actor, Edit, Household, Invitation, Planner, PlannerEvents, Role},
 };
 use axum::{
@@ -23,6 +24,10 @@ pub(super) fn routes() -> Router<PgPool> {
 
 pub(super) fn membership_routes() -> Router<PgPool> {
     Router::new()
+        .route(
+            "/{membership}/notifications",
+            get(notifications).put(change_notification),
+        )
         .route("/{membership}/planner", get(read).put(write))
         .route("/{membership}/planner/changes/{revision}", get(changes))
         .route("/{membership}/invitations", post(invite))
@@ -164,4 +169,24 @@ async fn changes(
             None => StatusCode::NO_CONTENT.into_response(),
         },
     )
+}
+
+async fn notifications(
+    State(pool): State<PgPool>,
+    actor: Actor,
+    Path(membership): Path<Uuid>,
+) -> Result<Json<Preferences>, Error> {
+    preferences(&pool, actor, membership, None).await.map(Json)
+}
+
+async fn change_notification(
+    State(pool): State<PgPool>,
+    actor: Actor,
+    Path(membership): Path<Uuid>,
+    body: Result<Json<Change>, JsonRejection>,
+) -> Result<Json<Preferences>, Error> {
+    let Json(change) = body.map_err(json_error)?;
+    preferences(&pool, actor, membership, Some(change))
+        .await
+        .map(Json)
 }

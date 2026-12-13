@@ -239,7 +239,9 @@ pub fn router_with_sign_in(
         );
     }
     if let Some(provider) = apple {
-        app = app.layer(Extension(provider));
+        app = app
+            .layer(Extension(provider))
+            .layer(Extension(crate::households::PlannerEvents::new()));
     }
     app.layer(Extension(MediaGrantsEnabled(media_grants)))
         .layer(Extension(oauth))

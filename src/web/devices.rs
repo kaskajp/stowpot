@@ -1,7 +1,7 @@
 use super::{AppleSignIn, MAX_REQUEST_BYTES, json_error, no_store};
 use crate::{
     error::Error,
-    households::{Actor, Edit, Household, Planner, Role, devices},
+    households::{Actor, Household, Role, devices},
     personal::Session,
 };
 use axum::{
@@ -18,16 +18,15 @@ use uuid::Uuid;
 
 pub(super) fn routes() -> Router<PgPool> {
     Router::new()
-        .nest("/v1/device/household", super::households::administration())
+        .nest(
+            "/v1/device/household",
+            super::households::membership_routes(),
+        )
         .route("/v1/device/pairing", post(start))
         .route("/v1/device/adult-pairing", post(start_adult))
         .route("/v1/device/approval", post(preview))
         .route("/v1/device/claim", post(claim))
         .route("/v1/device/household", get(lookup))
-        .route(
-            "/v1/device/household/{membership}/planner",
-            get(read).put(write),
-        )
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
         .layer(middleware::from_fn(no_store))
 }
@@ -144,39 +143,4 @@ async fn lookup(
     devices::lookup(&pool, &apple.accounts().client_id, bearer(&headers)?)
         .await
         .map(Json)
-}
-
-async fn read(
-    State(pool): State<PgPool>,
-    Extension(apple): Extension<AppleSignIn>,
-    Path(membership): Path<Uuid>,
-    headers: HeaderMap,
-) -> Result<Json<Planner>, Error> {
-    devices::planner(
-        &pool,
-        &apple.accounts().client_id,
-        bearer(&headers)?,
-        membership,
-        None,
-    )
-    .await
-    .map(Json)
-}
-
-async fn write(
-    State(pool): State<PgPool>,
-    Extension(apple): Extension<AppleSignIn>,
-    Path(membership): Path<Uuid>,
-    headers: HeaderMap,
-    body: Result<Json<Edit>, JsonRejection>,
-) -> Result<Json<Planner>, Error> {
-    devices::planner(
-        &pool,
-        &apple.accounts().client_id,
-        bearer(&headers)?,
-        membership,
-        Some(body.map_err(json_error)?.0),
-    )
-    .await
-    .map(Json)
 }

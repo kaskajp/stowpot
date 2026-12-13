@@ -190,6 +190,28 @@ paths:
       responses:
         '200': { $ref: '#/components/responses/Household' }
         '401': { $ref: '#/components/responses/Error' }
+  /v1/device/household/{membership}/planner/changes/{revision}:
+    parameters:
+      - { $ref: '#/components/parameters/Membership' }
+      - { name: revision, in: path, required: true, schema: { type: integer, format: int64, minimum: 0 } }
+    get:
+      operationId: waitForDevicePlannerChange
+      security: [{ deviceToken: [] }]
+      summary: Wait up to nine seconds for a different planner revision
+      responses:
+        '200':
+          description: The stored revision differs. Read the planner again.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [revision]
+                properties:
+                  revision: { type: integer, format: int64, minimum: 0 }
+        '204': { description: No change observed. Resume waiting from the same revision. }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
   /v1/device/household/{membership}/planner:
     parameters:
       - { $ref: '#/components/parameters/Membership' }
@@ -438,6 +460,27 @@ paths:
         '403': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
         '409': { $ref: '#/components/responses/Error' }
+  /v1/household/{membership}/planner/changes/{revision}:
+    parameters:
+      - { $ref: '#/components/parameters/Membership' }
+      - { name: revision, in: path, required: true, schema: { type: integer, format: int64, minimum: 0 } }
+    get:
+      operationId: waitForHouseholdPlannerChange
+      summary: Wait up to nine seconds for a different planner revision
+      responses:
+        '200':
+          description: The stored revision differs. Read the planner again.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [revision]
+                properties:
+                  revision: { type: integer, format: int64, minimum: 0 }
+        '204': { description: No change observed. Resume waiting from the same revision. }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
   /v1/household/{membership}/planner:
     parameters:
       - { $ref: '#/components/parameters/Membership' }

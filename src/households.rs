@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::{FromRow, PgPool, Postgres, Transaction};
+use std::time::Duration;
+use tokio::sync::broadcast;
 use uuid::Uuid;
 
 #[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize, sqlx::Type)]
@@ -144,18 +146,27 @@ pub(crate) enum Actor {
 }
 
 impl Actor {
+    async fn access<'a>(
+        &self,
+        pool: &'a PgPool,
+        membership: Uuid,
+    ) -> Result<(Transaction<'a, Postgres>, Access), Error> {
+        let (tx, access) = match self {
+            Self::Account(actor) => scoped(pool, *actor, membership).await?,
+            Self::Device { client, token } => devices::authorized(pool, client, token).await?,
+        };
+        if access.membership_id != membership {
+            return Err(Error::Forbidden("current household membership is required"));
+        }
+        Ok((tx, access))
+    }
+
     async fn adult(
         self,
         pool: &PgPool,
         membership: Uuid,
     ) -> Result<(Transaction<'_, Postgres>, Access), Error> {
-        let (tx, access) = match self {
-            Self::Account(actor) => scoped(pool, actor, membership).await?,
-            Self::Device { client, token } => devices::authorized(pool, &client, &token).await?,
-        };
-        if access.membership_id != membership {
-            return Err(Error::Forbidden("current household membership is required"));
-        }
+        let (tx, access) = self.access(pool, membership).await?;
         access.adult()?;
         Ok((tx, access))
     }
@@ -377,47 +388,95 @@ pub(crate) async fn revoke(
     Ok(())
 }
 
-pub(crate) async fn planner(
-    pool: &PgPool,
-    actor: Principal,
-    membership: Uuid,
-    edit: Option<Edit>,
-) -> Result<Planner, Error> {
-    let (tx, access) = scoped(pool, actor, membership).await?;
-    shared_planner(tx, access, edit).await
+#[derive(Clone)]
+pub(crate) struct PlannerEvents(broadcast::Sender<Uuid>);
+
+impl PlannerEvents {
+    pub(crate) fn new() -> Self {
+        Self(broadcast::Sender::new(256))
+    }
+
+    pub(crate) async fn wait(
+        &self,
+        pool: &PgPool,
+        actor: Actor,
+        membership: Uuid,
+        revision: i64,
+    ) -> Result<Option<i64>, Error> {
+        if revision < 0 {
+            return Err(Error::Invalid("expected a nonnegative revision"));
+        }
+        // Subscribe first so a commit between the revision check and recv cannot be missed.
+        let mut events = self.0.subscribe();
+        let (household, current) = revision_for(pool, &actor, membership).await?;
+        if current != revision {
+            return Ok(Some(current));
+        }
+        let wake = async {
+            while let Ok(changed) = events.recv().await {
+                if changed == household {
+                    break;
+                }
+            }
+        };
+        if tokio::time::timeout(Duration::from_secs(9), wake)
+            .await
+            .is_err()
+        {
+            return Ok(None);
+        }
+        let (_, latest) = revision_for(pool, &actor, membership).await?;
+        Ok((latest != revision).then_some(latest))
+    }
 }
 
-async fn shared_planner(
-    mut tx: Transaction<'_, Postgres>,
-    access: Access,
-    edit: Option<Edit>,
-) -> Result<Planner, Error> {
-    let planner = match edit {
-        None => {
-            sqlx::query_as("SELECT revision, planner FROM households WHERE id = $1")
-                .bind(access.id)
-                .fetch_one(&mut *tx)
-                .await?
-        }
-        Some(edit) => {
-            if !edit.planner.is_object() || edit.expected_revision < 0 {
-                return Err(Error::Invalid(
-                    "expected a planner object and nonnegative revision",
-                ));
-            }
-            sqlx::query_as(
-                "UPDATE households SET planner = $1, revision = revision + 1
-                            WHERE id = $2 AND revision = $3 RETURNING revision, planner",
-            )
-            .bind(edit.planner)
-            .bind(access.id)
-            .bind(edit.expected_revision)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or(Error::Conflict("planner revision changed"))?
-        }
-    };
+async fn revision_for(
+    pool: &PgPool,
+    actor: &Actor,
+    membership: Uuid,
+) -> Result<(Uuid, i64), Error> {
+    let (mut tx, access) = actor.access(pool, membership).await?;
+    let revision = sqlx::query_scalar("SELECT revision FROM households WHERE id = $1")
+        .bind(access.id)
+        .fetch_one(&mut *tx)
+        .await?;
     tx.commit().await?;
+    Ok((access.id, revision))
+}
+
+pub(crate) async fn planner(
+    pool: &PgPool,
+    actor: Actor,
+    membership: Uuid,
+    edit: Option<(Edit, &PlannerEvents)>,
+) -> Result<Planner, Error> {
+    let (mut tx, access) = actor.access(pool, membership).await?;
+    let Some((edit, events)) = edit else {
+        let planner = sqlx::query_as("SELECT revision, planner FROM households WHERE id = $1")
+            .bind(access.id)
+            .fetch_one(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        return Ok(planner);
+    };
+    if !edit.planner.is_object() || edit.expected_revision < 0 {
+        return Err(Error::Invalid(
+            "expected a planner object and nonnegative revision",
+        ));
+    }
+    let planner = sqlx::query_as(
+        "UPDATE households SET planner = $1, revision = revision + 1
+        WHERE id = $2 AND revision = $3 RETURNING revision, planner",
+    )
+    .bind(edit.planner)
+    .bind(access.id)
+    .bind(edit.expected_revision)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(Error::Conflict("planner revision changed"))?;
+    tx.commit().await?;
+    // No receiver means there are no active readers. Reconnecting clients check the stored revision.
+    let _ = events.0.send(access.id);
     Ok(planner)
 }
 

@@ -446,3 +446,9 @@ Each claim creates one child membership. Removing the member or signing out ends
 Migration 26 adds POST /v1/device/adult-pairing. An existing adult must explicitly approve that code with `adult_name` in place of `child_name`. The two code types cannot be interchanged. The preview includes the role and corresponding name. Claim, refresh, expiry and logout use the same flow as child devices.
 
 Adult device tokens can manage invitations, pair devices and revoke other members under /v1/device/household/{membership}. They have no CMS or personal account access. A household that still has members must retain at least one adult with an Apple account for recovery. Revocation cancels the device's outstanding invitations and approvals.
+
+## Foreground planner changes
+
+An authenticated member can wait at `GET /v1/household/{membership}/planner/changes/{revision}`. Paired devices use the same path under `/v1/device/household`. A different revision returns immediately. Otherwise the server waits up to nine seconds without holding a database connection. Set the proxy response timeout above that interval.
+
+Each API process wakes its own waiting readers after a successful write. Clients of another replica learn about the write at the next revision check. The response carries only the current revision. Read the planner through the normal membership checks and continue to send the expected revision on writes.

@@ -1,7 +1,7 @@
 use super::{Principal, json_error};
 use crate::{
     error::Error,
-    households::{self, Actor, Edit, Household, Invitation, Planner, Role},
+    households::{self, Actor, Edit, Household, Invitation, Planner, PlannerEvents, Role},
 };
 use axum::{
     Extension, Json, Router,
@@ -18,12 +18,13 @@ pub(super) fn routes() -> Router<PgPool> {
     Router::new()
         .route("/v1/household", get(lookup).post(create))
         .route("/v1/household/join", post(join))
-        .route("/v1/household/{membership}/planner", get(read).put(write))
-        .nest("/v1/household", administration())
+        .nest("/v1/household", membership_routes())
 }
 
-pub(super) fn administration() -> Router<PgPool> {
+pub(super) fn membership_routes() -> Router<PgPool> {
     Router::new()
+        .route("/{membership}/planner", get(read).put(write))
+        .route("/{membership}/planner/changes/{revision}", get(changes))
         .route("/{membership}/invitations", post(invite))
         .route("/{membership}/pairings", post(super::devices::approve))
         .route("/{membership}/invitations/{id}", delete(cancel))
@@ -130,7 +131,7 @@ async fn revoke(
 
 async fn read(
     State(pool): State<PgPool>,
-    Extension(actor): Extension<Principal>,
+    actor: Actor,
     Path(membership): Path<Uuid>,
 ) -> Result<Json<Planner>, Error> {
     households::planner(&pool, actor, membership, None)
@@ -140,12 +141,27 @@ async fn read(
 
 async fn write(
     State(pool): State<PgPool>,
-    Extension(actor): Extension<Principal>,
+    Extension(events): Extension<PlannerEvents>,
+    actor: Actor,
     Path(membership): Path<Uuid>,
     body: Result<Json<Edit>, JsonRejection>,
 ) -> Result<Json<Planner>, Error> {
     let Json(edit) = body.map_err(json_error)?;
-    households::planner(&pool, actor, membership, Some(edit))
+    households::planner(&pool, actor, membership, Some((edit, &events)))
         .await
         .map(Json)
+}
+
+async fn changes(
+    State(pool): State<PgPool>,
+    Extension(events): Extension<PlannerEvents>,
+    actor: Actor,
+    Path((membership, revision)): Path<(Uuid, i64)>,
+) -> Result<Response, Error> {
+    Ok(
+        match events.wait(&pool, actor, membership, revision).await? {
+            Some(revision) => Json(serde_json::json!({"revision":revision})).into_response(),
+            None => StatusCode::NO_CONTENT.into_response(),
+        },
+    )
 }

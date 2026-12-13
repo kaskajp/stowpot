@@ -695,3 +695,89 @@ async fn adult_pairing_is_role_bound_and_never_grants_private_cms_access() -> an
     );
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database and OpenSSL"]
+async fn planner_wait_observes_commits_across_devices_and_checks_membership() -> anyhow::Result<()>
+{
+    let app = App::start().await?;
+    let owner = app.session("owner").await?;
+    let other = app.session("other").await?;
+    let family = app.create_family(&owner).await?;
+    let path = format!("/{}/planner", member(&family));
+    let changes = format!("{path}/changes/0");
+    assert_eq!(
+        app.household(&other, Method::GET, &changes)
+            .send()
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        app.household(&owner, Method::GET, &format!("{path}/changes/-1"))
+            .send()
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    let challenge: Value = app.device("pairing").send().await?.json().await?;
+    app.approve(&owner, &family, &challenge)
+        .send()
+        .await?
+        .error_for_status()?;
+    let preview = app.preview(&challenge).send().await?.json().await?;
+    let tablet: Value = app
+        .claim(&challenge, &preview)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let id = tablet["user_id"].as_str().unwrap();
+    let device = |method, suffix: &str| {
+        app.client
+            .request(
+                method,
+                format!("{}/device/household/{id}/planner{suffix}", app.base),
+            )
+            .bearer_auth(access(&tablet))
+    };
+    let edit = |revision: i64| json!({"expected_revision":revision,"planner":{"tasks":[]}});
+
+    let wait = app.household(&owner, Method::GET, &changes);
+    let save = device(Method::PUT, "").json(&edit(0));
+    let (wake, written) = tokio::try_join!(
+        wait.timeout(std::time::Duration::from_secs(3)).send(),
+        save.send()
+    )?;
+    written.error_for_status()?;
+    assert_eq!(
+        wake.error_for_status()?.json::<Value>().await?,
+        json!({"revision":1})
+    );
+
+    app.household(&owner, Method::PUT, &path)
+        .json(&edit(1))
+        .send()
+        .await?
+        .error_for_status()?;
+    let catch_up = device(Method::GET, "/changes/1")
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(catch_up.json::<Value>().await?, json!({"revision":2}));
+    app.household(
+        &owner,
+        Method::DELETE,
+        &format!("/{}/members/{id}", member(&family)),
+    )
+    .send()
+    .await?
+    .error_for_status()?;
+    assert_eq!(
+        device(Method::GET, "/changes/0").send().await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    Ok(())
+}

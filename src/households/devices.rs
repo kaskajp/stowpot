@@ -1,4 +1,4 @@
-use super::{Access, Actor, Edit, Household, Planner, Role, describe, label, shared_planner};
+use super::{Access, Actor, Household, Role, describe, label};
 use crate::{
     error::Error,
     personal::{Session, digest, secret},
@@ -243,18 +243,4 @@ pub(crate) async fn lookup(pool: &PgPool, client: &str, token: &str) -> Result<H
     let household = describe(&mut tx, access).await?;
     tx.commit().await?;
     Ok(household)
-}
-
-pub(crate) async fn planner(
-    pool: &PgPool,
-    client: &str,
-    token: &str,
-    membership: Uuid,
-    edit: Option<Edit>,
-) -> Result<Planner, Error> {
-    let (tx, access) = authorized(pool, client, token).await?;
-    if membership != access.membership_id {
-        return Err(Error::Forbidden("current device membership is required"));
-    }
-    shared_planner(tx, access, edit).await
 }

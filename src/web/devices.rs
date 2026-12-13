@@ -1,7 +1,7 @@
-use super::{AppleSignIn, MAX_REQUEST_BYTES, Principal, json_error, no_store};
+use super::{AppleSignIn, MAX_REQUEST_BYTES, json_error, no_store};
 use crate::{
     error::Error,
-    households::{Edit, Household, Planner, devices},
+    households::{Actor, Edit, Household, Planner, Role, devices},
     personal::Session,
 };
 use axum::{
@@ -18,7 +18,9 @@ use uuid::Uuid;
 
 pub(super) fn routes() -> Router<PgPool> {
     Router::new()
+        .nest("/v1/device/household", super::households::administration())
         .route("/v1/device/pairing", post(start))
+        .route("/v1/device/adult-pairing", post(start_adult))
         .route("/v1/device/approval", post(preview))
         .route("/v1/device/claim", post(claim))
         .route("/v1/device/household", get(lookup))
@@ -32,9 +34,10 @@ pub(super) fn routes() -> Router<PgPool> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Approval {
-    code: String,
-    child_name: String,
+#[serde(untagged)]
+pub(super) enum Approval {
+    Child { code: String, child_name: String },
+    Adult { code: String, adult_name: String },
 }
 
 #[derive(Deserialize)]
@@ -54,7 +57,16 @@ async fn start(
     State(pool): State<PgPool>,
     Extension(apple): Extension<AppleSignIn>,
 ) -> Result<Json<devices::Challenge>, Error> {
-    devices::start(&pool, &apple.accounts().client_id)
+    devices::start(&pool, &apple.accounts().client_id, Role::Child)
+        .await
+        .map(Json)
+}
+
+async fn start_adult(
+    State(pool): State<PgPool>,
+    Extension(apple): Extension<AppleSignIn>,
+) -> Result<Json<devices::Challenge>, Error> {
+    devices::start(&pool, &apple.accounts().client_id, Role::Adult)
         .await
         .map(Json)
 }
@@ -62,18 +74,23 @@ async fn start(
 pub(super) async fn approve(
     State(pool): State<PgPool>,
     Extension(apple): Extension<AppleSignIn>,
-    Extension(actor): Extension<Principal>,
+    actor: Actor,
     Path(membership): Path<Uuid>,
     body: Result<Json<Approval>, JsonRejection>,
 ) -> Result<StatusCode, Error> {
     let Json(input) = body.map_err(json_error)?;
+    let (code, name, role) = match input {
+        Approval::Child { code, child_name } => (code, child_name, Role::Child),
+        Approval::Adult { code, adult_name } => (code, adult_name, Role::Adult),
+    };
     devices::approve(
         &pool,
         actor,
         membership,
         &apple.accounts().client_id,
-        &input.code,
-        &input.child_name,
+        &code,
+        &name,
+        role,
     )
     .await?;
     Ok(StatusCode::NO_CONTENT)
@@ -109,7 +126,7 @@ async fn claim(
     .map(Json)
 }
 
-fn bearer(headers: &HeaderMap) -> Result<&str, Error> {
+pub(super) fn bearer(headers: &HeaderMap) -> Result<&str, Error> {
     headers
         .get(header::AUTHORIZATION)
         .and_then(|h| h.to_str().ok())

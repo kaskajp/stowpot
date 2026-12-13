@@ -64,7 +64,7 @@ paths:
   /v1/auth/logout:
     post:
       operationId: endPersonalSession
-      summary: End the session and remove its child profile if this is a paired device
+      summary: End the session and remove its device profile if this is a paired device
       security: []
       requestBody: { $ref: '#/components/requestBodies/RefreshToken' }
       responses:
@@ -89,12 +89,30 @@ paths:
                   device_secret: { type: string, pattern: '^[a-f0-9]{64}$' }
                   expires_at: { type: string, format: date-time }
         '429': { $ref: '#/components/responses/Error' }
+  /v1/device/adult-pairing:
+    post:
+      operationId: startAdultDevicePairing
+      summary: Request a ten-minute adult device code and a private device secret
+      security: []
+      responses:
+        '200':
+          description: Show only the code to a trusted adult. Keep the device secret in memory.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code, device_secret, expires_at]
+                properties:
+                  code: { type: string, pattern: '^[a-f0-9]{12}$' }
+                  device_secret: { type: string, pattern: '^[a-f0-9]{64}$' }
+                  expires_at: { type: string, format: date-time }
+        '429': { $ref: '#/components/responses/Error' }
   /v1/household/{membership}/pairings:
     parameters:
       - { $ref: '#/components/parameters/Membership' }
     post:
       operationId: approveChildDevice
-      summary: Approve a device as an adult in this household
+      summary: Approve the matching role with either child_name or adult_name
       requestBody:
         required: true
         content:
@@ -102,12 +120,16 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [code, child_name]
+              required: [code]
+              oneOf:
+                - required: [child_name]
+                - required: [adult_name]
               properties:
                 code: { type: string, pattern: '^[a-f0-9]{12}$' }
+                adult_name: { $ref: '#/components/schemas/HouseholdName' }
                 child_name: { $ref: '#/components/schemas/HouseholdName' }
       responses:
-        '204': { description: Pending approval is now cancellable as a child invitation. }
+        '204': { description: Pending approval is now cancellable as an invitation. }
         '400': { $ref: '#/components/responses/Error' }
         '401': { $ref: '#/components/responses/Error' }
         '403': { $ref: '#/components/responses/Error' }
@@ -129,21 +151,23 @@ paths:
       responses:
         '204': { description: Waiting for adult approval. }
         '200':
-          description: Confirm the household and child names before claiming.
+          description: Confirm the household, role and display name before claiming.
           content:
             application/json:
               schema:
                 type: object
-                required: [id, household_name, child_name]
+                required: [id, household_name, role]
                 properties:
                   id: { type: string, format: uuid }
                   household_name: { type: string }
                   child_name: { type: string }
+                  adult_name: { type: string }
+                  role: { $ref: '#/components/schemas/HouseholdRole' }
         '403': { $ref: '#/components/responses/Error' }
   /v1/device/claim:
     post:
       operationId: claimChildDevice
-      summary: Exchange an approved pairing once for a child device session
+      summary: Exchange an approved pairing once for a household device session
       security: []
       requestBody:
         required: true
@@ -320,6 +344,93 @@ paths:
       - { $ref: '#/components/parameters/ResourceId' }
     delete:
       operationId: revokeHouseholdAccess
+      summary: Revoke a different member's access and their unused invitations as an adult
+      responses:
+        '204': { description: Shared planner and personal workspaces remain intact. }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /v1/device/household/{membership}/pairings:
+    parameters:
+      - { $ref: '#/components/parameters/Membership' }
+    post:
+      security: [{ deviceToken: [] }]
+      operationId: device_approveChildDevice
+      summary: Approve the matching role with either child_name or adult_name
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [code]
+              oneOf:
+                - required: [child_name]
+                - required: [adult_name]
+              properties:
+                code: { type: string, pattern: '^[a-f0-9]{12}$' }
+                adult_name: { $ref: '#/components/schemas/HouseholdName' }
+                child_name: { $ref: '#/components/schemas/HouseholdName' }
+      responses:
+        '204': { description: Pending approval is now cancellable as an invitation. }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { description: Invalid, expired or previously approved code. }
+  /v1/device/household/{membership}/invitations:
+    parameters:
+      - { $ref: '#/components/parameters/Membership' }
+    post:
+      security: [{ deviceToken: [] }]
+      operationId: device_inviteHouseholdMember
+      summary: Issue an invitation as a current adult
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [role]
+              properties:
+                role: { $ref: '#/components/schemas/HouseholdRole' }
+      responses:
+        '201':
+          description: The code is only returned once and expires in 24 hours.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, code, expires_at]
+                properties:
+                  id: { type: string, format: uuid }
+                  code: { type: string, pattern: '^[a-f0-9]{64}$' }
+                  expires_at: { type: string, format: date-time }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+  /v1/device/household/{membership}/invitations/{id}:
+    parameters:
+      - { $ref: '#/components/parameters/Membership' }
+      - { $ref: '#/components/parameters/ResourceId' }
+    delete:
+      security: [{ deviceToken: [] }]
+      operationId: device_cancelHouseholdInvitation
+      summary: Cancel an outstanding invitation as an adult
+      responses:
+        '204': { description: Invitation cancelled. }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /v1/device/household/{membership}/members/{id}:
+    parameters:
+      - { $ref: '#/components/parameters/Membership' }
+      - { $ref: '#/components/parameters/ResourceId' }
+    delete:
+      security: [{ deviceToken: [] }]
+      operationId: device_revokeHouseholdAccess
       summary: Revoke a different member's access and their unused invitations as an adult
       responses:
         '204': { description: Shared planner and personal workspaces remain intact. }
@@ -1709,7 +1820,7 @@ components:
     deviceToken:
       type: http
       scheme: bearer
-      description: Household-only child device token.
+      description: Household-only device token.
     workspaceToken:
       type: http
       scheme: bearer

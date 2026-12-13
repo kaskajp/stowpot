@@ -440,3 +440,9 @@ Migration 25 adds pairing to Apple-enabled instances. A child needs no Apple acc
 4. Save the returned token pair securely. Use /v1/device/household and /v1/device/household/{membership}/planner for the roster and revision-checked planner. No other household, account or CMS permissions are granted. Device sessions use the existing refresh and logout endpoints with 15-minute access and a fixed 30-day refresh deadline.
 
 Each claim creates one child membership. Removing the member or signing out ends device access and removes the profile. A disconnected device may retain offline data. After expiration or lost credentials, revoke the old profile and pair again. Before deleting the last adult account, remove child profiles or add another adult.
+
+## Adult tablet pairing
+
+Migration 26 adds POST /v1/device/adult-pairing. An existing adult must explicitly approve that code with `adult_name` in place of `child_name`. The two code types cannot be interchanged. The preview includes the role and corresponding name. Claim, refresh, expiry and logout use the same flow as child devices.
+
+Adult device tokens can manage invitations, pair devices and revoke other members under /v1/device/household/{membership}. They have no CMS or personal account access. A household that still has members must retain at least one adult with an Apple account for recovery. Revocation cancels the device's outstanding invitations and approvals.

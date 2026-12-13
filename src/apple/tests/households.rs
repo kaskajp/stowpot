@@ -559,3 +559,139 @@ async fn device_logout_removes_only_the_paired_child() -> anyhow::Result<()> {
     assert_eq!(remaining, family);
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database and OpenSSL"]
+async fn adult_pairing_is_role_bound_and_never_grants_private_cms_access() -> anyhow::Result<()> {
+    let app = App::start().await?;
+    let owner = app.session("owner").await?;
+    let family = app.create_family(&owner).await?;
+    let child: Value = app.device("pairing").send().await?.json().await?;
+    let tablet: Value = app
+        .device("adult-pairing")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let approve = |request: &Value| {
+        app.household(
+            &owner,
+            Method::POST,
+            &format!("/{}/pairings", member(&family)),
+        )
+        .json(&json!({"code":request["code"],"adult_name":"Tablet"}))
+    };
+    assert_eq!(approve(&child).send().await?.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        app.approve(&owner, &family, &tablet).send().await?.status(),
+        StatusCode::CONFLICT
+    );
+    approve(&tablet).send().await?.error_for_status()?;
+    let preview: Value = app.preview(&tablet).send().await?.json().await?;
+    assert_eq!(preview["role"], "adult");
+    assert_eq!(preview["adult_name"], "Tablet");
+    let session: Value = app
+        .claim(&tablet, &preview)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let session: Value = app
+        .rotate(&session)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(
+        app.items(&session).await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let id = session["user_id"].as_str().unwrap();
+    let admin = |method, path: &str| {
+        app.client
+            .request(method, format!("{}/device/household/{id}/{path}", app.base))
+            .bearer_auth(access(&session))
+    };
+    assert_eq!(
+        admin(Method::DELETE, &format!("members/{}", member(&family)))
+            .send()
+            .await?
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let invitation: Value = admin(Method::POST, "invitations")
+        .json(&json!({"role":"adult"}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let other = app.session("second").await?;
+    let joined: Value = app
+        .join_family(&other, &invitation)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    admin(Method::DELETE, &format!("members/{}", member(&joined)))
+        .send()
+        .await?
+        .error_for_status()?;
+    admin(Method::POST, "pairings")
+        .json(&json!({"code":child["code"],"child_name":"Sam"}))
+        .send()
+        .await?
+        .error_for_status()?;
+    let child_preview: Value = app.preview(&child).send().await?.json().await?;
+    let child_session: Value = app
+        .claim(&child, &child_preview)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let child_id = child_session["user_id"].as_str().unwrap();
+    let denied = app
+        .device(&format!("household/{child_id}/invitations"))
+        .bearer_auth(access(&child_session))
+        .json(&json!({"role":"adult"}))
+        .send()
+        .await?;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    admin(Method::DELETE, &format!("members/{child_id}"))
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(
+        app.rotate(&child_session).send().await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let pending: Value = admin(Method::POST, "invitations")
+        .json(&json!({"role":"child"}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    app.household(
+        &owner,
+        Method::DELETE,
+        &format!("/{}/members/{id}", member(&family)),
+    )
+    .send()
+    .await?
+    .error_for_status()?;
+    assert_eq!(
+        app.join_family(&other, &pending).send().await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        app.rotate(&session).send().await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    Ok(())
+}

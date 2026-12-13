@@ -1,12 +1,12 @@
 use super::{Principal, json_error};
 use crate::{
     error::Error,
-    households::{self, Edit, Household, Invitation, Planner, Role},
+    households::{self, Actor, Edit, Household, Invitation, Planner, Role},
 };
 use axum::{
     Extension, Json, Router,
-    extract::{Path, State, rejection::JsonRejection},
-    http::StatusCode,
+    extract::{FromRequestParts, Path, State, rejection::JsonRejection},
+    http::{StatusCode, request::Parts},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
@@ -18,17 +18,34 @@ pub(super) fn routes() -> Router<PgPool> {
     Router::new()
         .route("/v1/household", get(lookup).post(create))
         .route("/v1/household/join", post(join))
-        .route("/v1/household/{membership}/invitations", post(invite))
-        .route(
-            "/v1/household/{membership}/pairings",
-            post(super::devices::approve),
-        )
-        .route(
-            "/v1/household/{membership}/invitations/{id}",
-            delete(cancel),
-        )
-        .route("/v1/household/{membership}/members/{id}", delete(revoke))
         .route("/v1/household/{membership}/planner", get(read).put(write))
+        .nest("/v1/household", administration())
+}
+
+pub(super) fn administration() -> Router<PgPool> {
+    Router::new()
+        .route("/{membership}/invitations", post(invite))
+        .route("/{membership}/pairings", post(super::devices::approve))
+        .route("/{membership}/invitations/{id}", delete(cancel))
+        .route("/{membership}/members/{id}", delete(revoke))
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for Actor {
+    type Rejection = Error;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Error> {
+        if let Some(principal) = parts.extensions.get::<Principal>() {
+            return Ok(Self::Account(*principal));
+        }
+        let apple = parts
+            .extensions
+            .get::<super::AppleSignIn>()
+            .ok_or(Error::Unauthenticated)?;
+        Ok(Self::Device {
+            client: apple.accounts().client_id.clone(),
+            token: super::devices::bearer(&parts.headers)?.to_owned(),
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -84,7 +101,7 @@ async fn join(
 
 async fn invite(
     State(pool): State<PgPool>,
-    Extension(actor): Extension<Principal>,
+    actor: Actor,
     Path(membership): Path<Uuid>,
     body: Result<Json<Invite>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Invitation>), Error> {
@@ -95,7 +112,7 @@ async fn invite(
 
 async fn cancel(
     State(pool): State<PgPool>,
-    Extension(actor): Extension<Principal>,
+    actor: Actor,
     Path((membership, id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, Error> {
     households::cancel(&pool, actor, membership, id).await?;
@@ -104,7 +121,7 @@ async fn cancel(
 
 async fn revoke(
     State(pool): State<PgPool>,
-    Extension(actor): Extension<Principal>,
+    actor: Actor,
     Path((membership, id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, Error> {
     households::revoke(&pool, actor, membership, id).await?;

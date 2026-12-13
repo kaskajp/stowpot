@@ -1,6 +1,5 @@
-use super::{Access, Edit, Household, Planner, describe, label, scoped, shared_planner};
+use super::{Access, Actor, Edit, Household, Planner, Role, describe, label, shared_planner};
 use crate::{
-    credentials::Principal,
     error::Error,
     personal::{Session, digest, secret},
 };
@@ -24,10 +23,14 @@ pub(crate) struct Challenge {
 pub(crate) struct Approval {
     id: Uuid,
     household_name: String,
-    child_name: String,
+    role: Role,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    child_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    adult_name: Option<String>,
 }
 
-pub(crate) async fn start(pool: &PgPool, client: &str) -> Result<Challenge, Error> {
+pub(crate) async fn start(pool: &PgPool, client: &str, role: Role) -> Result<Challenge, Error> {
     let mut random = [0; 6];
     getrandom::fill(&mut random).map_err(|_| Error::Entropy)?;
     let code = hex::encode(random);
@@ -41,8 +44,8 @@ pub(crate) async fn start(pool: &PgPool, client: &str) -> Result<Challenge, Erro
         .execute(&mut *tx)
         .await?;
     let expires_at = sqlx::query_scalar(
-        "INSERT INTO household_pairings (id,client_id,code_digest,device_digest,expires_at)
-         SELECT $1,$2,$3,$4,now() + interval '10 minutes'
+        "INSERT INTO household_pairings (id,client_id,code_digest,device_digest,expires_at,role)
+         SELECT $1,$2,$3,$4,now() + interval '10 minutes',$5
          WHERE (SELECT count(*) FROM household_pairings) < 4096
          ON CONFLICT DO NOTHING RETURNING expires_at",
     )
@@ -50,6 +53,7 @@ pub(crate) async fn start(pool: &PgPool, client: &str) -> Result<Challenge, Erro
     .bind(client)
     .bind(digest(&code))
     .bind(digest(&device_secret))
+    .bind(role)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or(Error::PairingBusy)?;
@@ -63,19 +67,20 @@ pub(crate) async fn start(pool: &PgPool, client: &str) -> Result<Challenge, Erro
 
 pub(crate) async fn approve(
     pool: &PgPool,
-    actor: Principal,
+    actor: Actor,
     membership: Uuid,
     client: &str,
     code: &str,
     name: &str,
+    role: Role,
 ) -> Result<(), Error> {
-    let (mut tx, access) = scoped(pool, actor, membership).await?;
-    access.adult()?;
+    let (mut tx, _) = actor.adult(pool, membership).await?;
     let changed = sqlx::query(
         "UPDATE household_pairings SET issuer_id = $1, child_name = $2
-         WHERE client_id = $3 AND code_digest = $4 AND issuer_id IS NULL AND expires_at > clock_timestamp()",
+         WHERE client_id = $3 AND code_digest = $4 AND role = $5 AND issuer_id IS NULL AND expires_at > clock_timestamp()",
     )
     .bind(membership).bind(label(name)?).bind(client).bind(digest(code))
+    .bind(role)
     .execute(&mut *tx).await?;
     if changed.rows_affected() == 0 {
         return Err(Error::Conflict(
@@ -91,8 +96,8 @@ pub(crate) async fn preview(
     client: &str,
     proof: &str,
 ) -> Result<Option<Approval>, Error> {
-    let approval: Option<(Uuid, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT p.id,h.name,p.child_name FROM household_pairings p
+    let approval: Option<(Uuid, Option<String>, Option<String>, Role)> = sqlx::query_as(
+        "SELECT p.id,h.name,p.child_name,p.role FROM household_pairings p
          LEFT JOIN household_members m ON m.id = p.issuer_id
          LEFT JOIN households h ON h.id = m.household_id
          WHERE p.client_id = $1 AND p.device_digest = $2 AND p.expires_at > clock_timestamp()",
@@ -102,10 +107,12 @@ pub(crate) async fn preview(
     .fetch_optional(pool)
     .await?;
     match approval.ok_or(INVALID)? {
-        (id, Some(household_name), Some(child_name)) => Ok(Some(Approval {
+        (id, Some(household_name), Some(name), role) => Ok(Some(Approval {
             id,
             household_name,
-            child_name,
+            role,
+            child_name: (role == Role::Child).then(|| name.clone()),
+            adult_name: (role == Role::Adult).then_some(name),
         })),
         _ => Ok(None),
     }
@@ -129,10 +136,11 @@ pub(crate) async fn claim(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or(INVALID)?;
-    let name: String = sqlx::query_scalar(
+    let (name, role): (String, Role) = sqlx::query_as(
         "DELETE FROM household_pairings p USING household_members m
          WHERE p.id = $1 AND p.issuer_id = m.id AND m.household_id = $2 AND m.role = 'adult'
-         AND p.expires_at > clock_timestamp() RETURNING p.child_name",
+         AND (m.user_id IS NOT NULL OR m.refresh_until > clock_timestamp())
+         AND p.expires_at > clock_timestamp() RETURNING p.child_name,p.role",
     )
     .bind(approval)
     .bind(household)
@@ -145,7 +153,7 @@ pub(crate) async fn claim(
     let (expires_at, refresh_until) = sqlx::query_as(
         "INSERT INTO household_members (id, household_id, name, role, device_client,
          access_digest, refresh_digest, expires_at, refresh_until)
-         VALUES ($1,$2,$3,'child',$4,$5,$6,now()+interval '15 minutes',now()+interval '30 days')
+         VALUES ($1,$2,$3,$7,$4,$5,$6,now()+interval '15 minutes',now()+interval '30 days')
          RETURNING expires_at, refresh_until",
     )
     .bind(id)
@@ -154,6 +162,7 @@ pub(crate) async fn claim(
     .bind(client)
     .bind(digest(&access_token))
     .bind(digest(&refresh_token))
+    .bind(role)
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -200,7 +209,7 @@ pub(crate) async fn logout(pool: &PgPool, client: &str, token: &str) -> Result<(
     Ok(())
 }
 
-async fn authorized<'a>(
+pub(super) async fn authorized<'a>(
     pool: &'a PgPool,
     client: &str,
     token: &str,
@@ -218,7 +227,7 @@ async fn authorized<'a>(
     let access = sqlx::query_as(
         "SELECT household_id AS id,id AS membership_id,role FROM household_members
          WHERE household_id = $1 AND device_client = $2 AND access_digest = $3
-           AND expires_at > clock_timestamp() AND role = 'child' FOR UPDATE",
+           AND expires_at > clock_timestamp() FOR UPDATE",
     )
     .bind(household)
     .bind(client)

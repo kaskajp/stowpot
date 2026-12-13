@@ -138,6 +138,29 @@ async fn scoped(
     Ok((tx, access))
 }
 
+pub(crate) enum Actor {
+    Account(Principal),
+    Device { client: String, token: String },
+}
+
+impl Actor {
+    async fn adult(
+        self,
+        pool: &PgPool,
+        membership: Uuid,
+    ) -> Result<(Transaction<'_, Postgres>, Access), Error> {
+        let (tx, access) = match self {
+            Self::Account(actor) => scoped(pool, actor, membership).await?,
+            Self::Device { client, token } => devices::authorized(pool, &client, &token).await?,
+        };
+        if access.membership_id != membership {
+            return Err(Error::Forbidden("current household membership is required"));
+        }
+        access.adult()?;
+        Ok((tx, access))
+    }
+}
+
 async fn describe(tx: &mut Transaction<'_, Postgres>, access: Access) -> Result<Household, Error> {
     let name = sqlx::query_scalar("SELECT name FROM households WHERE id = $1")
         .bind(access.id)
@@ -155,7 +178,7 @@ async fn describe(tx: &mut Transaction<'_, Postgres>, access: Access) -> Result<
                         JOIN household_members m ON m.id = i.issuer_id
                         WHERE m.household_id = $1 AND i.expires_at > now()
              UNION ALL
-             SELECT p.id, 'child'::household_role, p.expires_at FROM household_pairings p
+             SELECT p.id, p.role, p.expires_at FROM household_pairings p
                         JOIN household_members m ON m.id = p.issuer_id
                         WHERE m.household_id = $1 AND p.expires_at > now() ORDER BY id",
         )
@@ -237,12 +260,11 @@ pub(crate) async fn create(
 
 pub(crate) async fn invite(
     pool: &PgPool,
-    actor: Principal,
+    actor: Actor,
     membership: Uuid,
     role: Role,
 ) -> Result<Invitation, Error> {
-    let (mut tx, access) = scoped(pool, actor, membership).await?;
-    access.adult()?;
+    let (mut tx, _) = actor.adult(pool, membership).await?;
     let mut random = [0; 32];
     getrandom::fill(&mut random).map_err(|_| Error::Entropy)?;
     let code = hex::encode(random);
@@ -289,7 +311,8 @@ pub(crate) async fn join(
     let role: Role = sqlx::query_scalar(
         "DELETE FROM household_invitations i USING household_members m
          WHERE i.digest = $1 AND i.expires_at > clock_timestamp() AND i.issuer_id = m.id
-         AND m.household_id = $2 AND m.role = 'adult' RETURNING i.role",
+         AND m.household_id = $2 AND m.role = 'adult'
+         AND (m.user_id IS NOT NULL OR m.refresh_until > clock_timestamp()) RETURNING i.role",
     )
     .bind(digest)
     .bind(id)
@@ -301,12 +324,11 @@ pub(crate) async fn join(
 
 pub(crate) async fn cancel(
     pool: &PgPool,
-    actor: Principal,
+    actor: Actor,
     membership: Uuid,
     invite: Uuid,
 ) -> Result<(), Error> {
-    let (mut tx, access) = scoped(pool, actor, membership).await?;
-    access.adult()?;
+    let (mut tx, access) = actor.adult(pool, membership).await?;
     let removed = sqlx::query(
         "DELETE FROM household_invitations i USING household_members m
          WHERE i.id = $1 AND i.issuer_id = m.id AND m.household_id = $2",
@@ -334,15 +356,15 @@ pub(crate) async fn cancel(
 
 pub(crate) async fn revoke(
     pool: &PgPool,
-    actor: Principal,
+    actor: Actor,
     membership: Uuid,
     target: Uuid,
 ) -> Result<(), Error> {
-    let (mut tx, access) = scoped(pool, actor, membership).await?;
-    access.adult()?;
+    let (mut tx, access) = actor.adult(pool, membership).await?;
     if target == membership {
         return Err(Error::Conflict("cannot revoke your own membership"));
     }
+    ensure_recovery(&mut tx, access.id, target).await?;
     let removed = sqlx::query("DELETE FROM household_members WHERE id = $1 AND household_id = $2")
         .bind(target)
         .bind(access.id)
@@ -399,6 +421,28 @@ async fn shared_planner(
     Ok(planner)
 }
 
+// A paired adult session expires and cannot recover a household by signing in again.
+async fn ensure_recovery(
+    tx: &mut Transaction<'_, Postgres>,
+    household: Uuid,
+    leaving: Uuid,
+) -> Result<(), Error> {
+    let stranded: bool = sqlx::query_scalar(
+        "SELECT count(*) > 0 AND NOT bool_or(role = 'adult' AND user_id IS NOT NULL)
+         FROM household_members WHERE household_id = $1 AND id <> $2",
+    )
+    .bind(household)
+    .bind(leaving)
+    .fetch_one(&mut **tx)
+    .await?;
+    if stranded {
+        return Err(Error::Conflict(
+            "keep an adult with an Apple account in the household",
+        ));
+    }
+    Ok(())
+}
+
 async fn departure(
     tx: &mut Transaction<'_, Postgres>,
     user: UserId,
@@ -406,21 +450,7 @@ async fn departure(
     let Some(access) = current(tx, user).await? else {
         return Ok(None);
     };
-    if access.role == Role::Adult {
-        let children_only: bool = sqlx::query_scalar(
-            "SELECT count(*) > 0 AND bool_and(role = 'child') FROM household_members
-             WHERE household_id = $1 AND user_id IS DISTINCT FROM $2",
-        )
-        .bind(access.id)
-        .bind(user)
-        .fetch_one(&mut **tx)
-        .await?;
-        if children_only {
-            return Err(Error::Conflict(
-                "invite another adult before deleting your account",
-            ));
-        }
-    }
+    ensure_recovery(tx, access.id, access.membership_id).await?;
     Ok(Some(access))
 }
 

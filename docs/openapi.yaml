@@ -91,7 +91,145 @@ paths:
         '401': { $ref: '#/components/responses/Error' }
         '403': { $ref: '#/components/responses/Error' }
         '404': { description: Apple sign-in is disabled. }
+        '409': { description: Another adult is needed to keep the household active for children. }
         '503': { $ref: '#/components/responses/Error' }
+  /v1/household:
+    get:
+      operationId: getHousehold
+      summary: Read the current personal session's household
+      responses:
+        '200': { $ref: '#/components/responses/Household' }
+        '204': { description: No current household. }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+    post:
+      operationId: createHousehold
+      summary: Create a household and enroll the caller as an adult
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name, member_name]
+              properties:
+                name: { $ref: '#/components/schemas/HouseholdName' }
+                member_name: { $ref: '#/components/schemas/HouseholdName' }
+      responses:
+        '201': { $ref: '#/components/responses/Household' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /v1/household/join:
+    post:
+      operationId: joinHousehold
+      summary: Redeem a single-use invitation for the signed-in account
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [code, member_name]
+              properties:
+                code: { type: string, pattern: '^[a-f0-9]{64}$' }
+                member_name: { $ref: '#/components/schemas/HouseholdName' }
+      responses:
+        '200': { $ref: '#/components/responses/Household' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /v1/household/{membership}/invitations:
+    parameters:
+      - { $ref: '#/components/parameters/Membership' }
+    post:
+      operationId: inviteHouseholdMember
+      summary: Issue an invitation as a current adult
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [role]
+              properties:
+                role: { $ref: '#/components/schemas/HouseholdRole' }
+      responses:
+        '201':
+          description: The code is only returned once and expires in 24 hours.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, code, expires_at]
+                properties:
+                  id: { type: string, format: uuid }
+                  code: { type: string, pattern: '^[a-f0-9]{64}$' }
+                  expires_at: { type: string, format: date-time }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+  /v1/household/{membership}/invitations/{id}:
+    parameters:
+      - { $ref: '#/components/parameters/Membership' }
+      - { $ref: '#/components/parameters/ResourceId' }
+    delete:
+      operationId: cancelHouseholdInvitation
+      summary: Cancel an outstanding invitation as an adult
+      responses:
+        '204': { description: Invitation cancelled. }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /v1/household/{membership}/members/{id}:
+    parameters:
+      - { $ref: '#/components/parameters/Membership' }
+      - { $ref: '#/components/parameters/ResourceId' }
+    delete:
+      operationId: revokeHouseholdAccess
+      summary: Revoke a different member's access and their unused invitations as an adult
+      responses:
+        '204': { description: Shared planner and personal workspaces remain intact. }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /v1/household/{membership}/planner:
+    parameters:
+      - { $ref: '#/components/parameters/Membership' }
+    get:
+      operationId: getHouseholdPlanner
+      summary: Read the shared planner as a current member
+      responses:
+        '200': { $ref: '#/components/responses/HouseholdPlanner' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+    put:
+      operationId: reviseHouseholdPlanner
+      summary: Replace the current planner at a known revision
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [expected_revision, planner]
+              properties:
+                expected_revision: { type: integer, format: int64, minimum: 0 }
+                planner: { type: object }
+      responses:
+        '200': { $ref: '#/components/responses/HouseholdPlanner' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '413': { $ref: '#/components/responses/Error' }
   /v1/metrics:
     get:
       operationId: getMetrics
@@ -1424,6 +1562,12 @@ paths:
         '404': { description: OAuth is disabled. }
 components:
   parameters:
+    Membership:
+      in: path
+      name: membership
+      description: Current caller's membership_id returned by getHousehold.
+      required: true
+      schema: { type: string, format: uuid }
     ResourceId: { in: path, name: id, required: true, schema: { type: string, format: uuid } }
     MediaGrantSecret:
       in: path
@@ -1449,6 +1593,45 @@ components:
             properties:
               refresh_token: { type: string }
   responses:
+    Household:
+      description: Current household and caller's membership. Only adults see pending invitations.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [id, name, membership_id, members, invitations]
+            properties:
+              id: { type: string, format: uuid }
+              name: { $ref: '#/components/schemas/HouseholdName' }
+              membership_id: { type: string, format: uuid }
+              members:
+                type: array
+                items:
+                  type: object
+                  required: [id, name, role]
+                  properties:
+                    id: { type: string, format: uuid }
+                    name: { $ref: '#/components/schemas/HouseholdName' }
+                    role: { $ref: '#/components/schemas/HouseholdRole' }
+              invitations:
+                type: array
+                items:
+                  type: object
+                  required: [id, role, expires_at]
+                  properties:
+                    id: { type: string, format: uuid }
+                    role: { $ref: '#/components/schemas/HouseholdRole' }
+                    expires_at: { type: string, format: date-time }
+    HouseholdPlanner:
+      description: Current shared JSON planner. Revision zero has a null planner.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [revision, planner]
+            properties:
+              revision: { type: integer, format: int64, minimum: 0 }
+              planner: { type: [object, 'null'] }
     PersonalSession:
       description: Store the new token pair securely. The refresh deadline is absolute.
       content:
@@ -1506,6 +1689,8 @@ components:
                   field: { type: string, description: The field key for an invalid_field error. }
                   uploaded_bytes: { type: integer, format: int64, description: The current committed offset for an upload_offset error. }
   schemas:
+    HouseholdName: { type: string, minLength: 1, maxLength: 100 }
+    HouseholdRole: { type: string, enum: [adult, child] }
     ItemInput:
       type: object
       additionalProperties: false

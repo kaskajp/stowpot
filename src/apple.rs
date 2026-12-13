@@ -211,6 +211,7 @@ impl AppleSignIn {
         input: DeleteAccount,
     ) -> Result<(), Error> {
         let subject = self.accounts().subject(pool, principal).await?;
+        crate::households::check_departure(pool, principal).await?;
         self.revoke_grant(&input.authorization_code, &subject)
             .await?;
         self.accounts()

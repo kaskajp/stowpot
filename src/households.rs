@@ -1,0 +1,426 @@
+use crate::{credentials::Principal, error::Error, ids::UserId};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use sqlx::{FromRow, PgPool, Postgres, Transaction};
+use uuid::Uuid;
+
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize, sqlx::Type)]
+#[serde(rename_all = "snake_case")]
+#[sqlx(type_name = "household_role", rename_all = "snake_case")]
+pub(crate) enum Role {
+    Adult,
+    Child,
+}
+
+#[derive(Serialize, FromRow)]
+struct Member {
+    id: Uuid,
+    name: String,
+    role: Role,
+}
+
+#[derive(Serialize, FromRow)]
+struct Pending {
+    id: Uuid,
+    role: Role,
+    expires_at: DateTime<Utc>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct Household {
+    id: Uuid,
+    name: String,
+    membership_id: Uuid,
+    members: Vec<Member>,
+    invitations: Vec<Pending>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct Invitation {
+    id: Uuid,
+    code: String,
+    expires_at: DateTime<Utc>,
+}
+
+#[derive(FromRow, Serialize)]
+pub(crate) struct Planner {
+    revision: i64,
+    planner: Option<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Edit {
+    expected_revision: i64,
+    planner: Value,
+}
+
+#[derive(FromRow)]
+struct Access {
+    id: Uuid,
+    membership_id: Uuid,
+    role: Role,
+}
+
+impl Access {
+    fn adult(&self) -> Result<(), Error> {
+        if self.role != Role::Adult {
+            return Err(Error::Forbidden("an adult household member is required"));
+        }
+        Ok(())
+    }
+}
+
+fn label(name: &str) -> Result<&str, Error> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 100 || name.chars().any(char::is_control) {
+        return Err(Error::Invalid(
+            "provide a name of 1 to 100 printable characters",
+        ));
+    }
+    Ok(name)
+}
+
+async fn personal(pool: &PgPool, actor: Principal) -> Result<Transaction<'_, Postgres>, Error> {
+    if actor.token_id.is_some() {
+        return Err(Error::Forbidden("a personal session is required"));
+    }
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "SELECT 1 FROM personal_accounts WHERE user_id = $1 AND workspace_id = $2
+                 AND deletion_requested_at IS NULL FOR UPDATE",
+    )
+    .bind(actor.user_id)
+    .bind(actor.workspace_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(Error::Forbidden("a personal session is required"))?;
+    Ok(tx)
+}
+
+// Lock the household first, then read membership again after any concurrent removal commits.
+async fn current(
+    tx: &mut Transaction<'_, Postgres>,
+    user: UserId,
+) -> Result<Option<Access>, Error> {
+    let id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT h.id FROM households h JOIN household_members m ON m.household_id = h.id
+         WHERE m.user_id = $1 FOR UPDATE OF h",
+    )
+    .bind(user)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some(id) = id else { return Ok(None) };
+    Ok(sqlx::query_as(
+        "SELECT household_id AS id, id AS membership_id, role FROM household_members
+         WHERE user_id = $1 AND household_id = $2",
+    )
+    .bind(user)
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await?)
+}
+
+async fn scoped(
+    pool: &PgPool,
+    actor: Principal,
+    membership: Uuid,
+) -> Result<(Transaction<'_, Postgres>, Access), Error> {
+    let mut tx = personal(pool, actor).await?;
+    let access = current(&mut tx, actor.user_id)
+        .await?
+        .filter(|a| a.membership_id == membership)
+        .ok_or(Error::Forbidden("current household membership is required"))?;
+    Ok((tx, access))
+}
+
+async fn describe(tx: &mut Transaction<'_, Postgres>, access: Access) -> Result<Household, Error> {
+    let name = sqlx::query_scalar("SELECT name FROM households WHERE id = $1")
+        .bind(access.id)
+        .fetch_one(&mut **tx)
+        .await?;
+    let members = sqlx::query_as(
+        "SELECT id, name, role FROM household_members WHERE household_id = $1 ORDER BY id",
+    )
+    .bind(access.id)
+    .fetch_all(&mut **tx)
+    .await?;
+    let invitations = if access.role == Role::Adult {
+        sqlx::query_as(
+            "SELECT i.id, i.role, i.expires_at FROM household_invitations i
+                        JOIN household_members m ON m.id = i.issuer_id
+                        WHERE m.household_id = $1 AND i.expires_at > now() ORDER BY i.id",
+        )
+        .bind(access.id)
+        .fetch_all(&mut **tx)
+        .await?
+    } else {
+        Vec::new()
+    };
+    Ok(Household {
+        id: access.id,
+        name,
+        membership_id: access.membership_id,
+        members,
+        invitations,
+    })
+}
+
+pub(crate) async fn lookup(pool: &PgPool, actor: Principal) -> Result<Option<Household>, Error> {
+    let mut tx = personal(pool, actor).await?;
+    let result = match current(&mut tx, actor.user_id).await? {
+        Some(access) => Some(describe(&mut tx, access).await?),
+        None => None,
+    };
+    tx.commit().await?;
+    Ok(result)
+}
+
+async fn enroll(
+    mut tx: Transaction<'_, Postgres>,
+    user: UserId,
+    id: Uuid,
+    name: &str,
+    role: Role,
+) -> Result<Household, Error> {
+    let membership_id = Uuid::now_v7();
+    let inserted = sqlx::query(
+        "INSERT INTO household_members (id,household_id,user_id,name,role)
+                 VALUES ($1,$2,$3,$4,$5) ON CONFLICT (user_id) DO NOTHING",
+    )
+    .bind(membership_id)
+    .bind(id)
+    .bind(user)
+    .bind(label(name)?)
+    .bind(role)
+    .execute(&mut *tx)
+    .await?;
+    if inserted.rows_affected() != 1 {
+        return Err(Error::Conflict("already a household member"));
+    }
+    let household = describe(
+        &mut tx,
+        Access {
+            id,
+            membership_id,
+            role,
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(household)
+}
+
+pub(crate) async fn create(
+    pool: &PgPool,
+    actor: Principal,
+    name: &str,
+    member_name: &str,
+) -> Result<Household, Error> {
+    let mut tx = personal(pool, actor).await?;
+    let id = Uuid::now_v7();
+    sqlx::query("INSERT INTO households (id, name) VALUES ($1,$2)")
+        .bind(id)
+        .bind(label(name)?)
+        .execute(&mut *tx)
+        .await?;
+    enroll(tx, actor.user_id, id, member_name, Role::Adult).await
+}
+
+pub(crate) async fn invite(
+    pool: &PgPool,
+    actor: Principal,
+    membership: Uuid,
+    role: Role,
+) -> Result<Invitation, Error> {
+    let (mut tx, access) = scoped(pool, actor, membership).await?;
+    access.adult()?;
+    let mut random = [0; 32];
+    getrandom::fill(&mut random).map_err(|_| Error::Entropy)?;
+    let code = hex::encode(random);
+    let id = Uuid::now_v7();
+    sqlx::query("DELETE FROM household_invitations WHERE issuer_id = $1 AND expires_at <= now()")
+        .bind(membership)
+        .execute(&mut *tx)
+        .await?;
+    let expires_at = sqlx::query_scalar(
+        "INSERT INTO household_invitations (id,issuer_id,digest,role,expires_at)
+         VALUES ($1,$2,$3,$4,now() + interval '24 hours') RETURNING expires_at",
+    )
+    .bind(id)
+    .bind(membership)
+    .bind(Sha256::digest(code.as_bytes()).to_vec())
+    .bind(role)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Invitation {
+        id,
+        code,
+        expires_at,
+    })
+}
+
+pub(crate) async fn join(
+    pool: &PgPool,
+    actor: Principal,
+    code: &str,
+    name: &str,
+) -> Result<Household, Error> {
+    let mut tx = personal(pool, actor).await?;
+    let digest = Sha256::digest(code.as_bytes()).to_vec();
+    let invalid = || Error::Forbidden("invalid or expired invitation");
+    let id: Uuid = sqlx::query_scalar(
+        "SELECT h.id FROM household_invitations i JOIN household_members m ON m.id = i.issuer_id
+         JOIN households h ON h.id = m.household_id WHERE i.digest = $1 FOR UPDATE OF h",
+    )
+    .bind(&digest)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(invalid)?;
+    let role: Role = sqlx::query_scalar(
+        "DELETE FROM household_invitations i USING household_members m
+         WHERE i.digest = $1 AND i.expires_at > clock_timestamp() AND i.issuer_id = m.id
+         AND m.household_id = $2 AND m.role = 'adult' RETURNING i.role",
+    )
+    .bind(digest)
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(invalid)?;
+    enroll(tx, actor.user_id, id, name, role).await
+}
+
+pub(crate) async fn cancel(
+    pool: &PgPool,
+    actor: Principal,
+    membership: Uuid,
+    invite: Uuid,
+) -> Result<(), Error> {
+    let (mut tx, access) = scoped(pool, actor, membership).await?;
+    access.adult()?;
+    let removed = sqlx::query(
+        "DELETE FROM household_invitations i USING household_members m
+         WHERE i.id = $1 AND i.issuer_id = m.id AND m.household_id = $2",
+    )
+    .bind(invite)
+    .bind(access.id)
+    .execute(&mut *tx)
+    .await?;
+    if removed.rows_affected() != 1 {
+        return Err(Error::NotFound);
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+pub(crate) async fn revoke(
+    pool: &PgPool,
+    actor: Principal,
+    membership: Uuid,
+    target: Uuid,
+) -> Result<(), Error> {
+    let (mut tx, access) = scoped(pool, actor, membership).await?;
+    access.adult()?;
+    if target == membership {
+        return Err(Error::Conflict("cannot revoke your own membership"));
+    }
+    let removed = sqlx::query("DELETE FROM household_members WHERE id = $1 AND household_id = $2")
+        .bind(target)
+        .bind(access.id)
+        .execute(&mut *tx)
+        .await?;
+    if removed.rows_affected() != 1 {
+        return Err(Error::NotFound);
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+pub(crate) async fn planner(
+    pool: &PgPool,
+    actor: Principal,
+    membership: Uuid,
+    edit: Option<Edit>,
+) -> Result<Planner, Error> {
+    let (mut tx, access) = scoped(pool, actor, membership).await?;
+    let planner = match edit {
+        None => {
+            sqlx::query_as("SELECT revision, planner FROM households WHERE id = $1")
+                .bind(access.id)
+                .fetch_one(&mut *tx)
+                .await?
+        }
+        Some(edit) => {
+            if !edit.planner.is_object() || edit.expected_revision < 0 {
+                return Err(Error::Invalid(
+                    "expected a planner object and nonnegative revision",
+                ));
+            }
+            sqlx::query_as(
+                "UPDATE households SET planner = $1, revision = revision + 1
+                            WHERE id = $2 AND revision = $3 RETURNING revision, planner",
+            )
+            .bind(edit.planner)
+            .bind(access.id)
+            .bind(edit.expected_revision)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(Error::Conflict("planner revision changed"))?
+        }
+    };
+    tx.commit().await?;
+    Ok(planner)
+}
+
+async fn departure(
+    tx: &mut Transaction<'_, Postgres>,
+    user: UserId,
+) -> Result<Option<Access>, Error> {
+    let Some(access) = current(tx, user).await? else {
+        return Ok(None);
+    };
+    if access.role == Role::Adult {
+        let children_only: bool = sqlx::query_scalar(
+            "SELECT count(*) > 0 AND bool_and(role = 'child') FROM household_members
+             WHERE household_id = $1 AND user_id <> $2",
+        )
+        .bind(access.id)
+        .bind(user)
+        .fetch_one(&mut **tx)
+        .await?;
+        if children_only {
+            return Err(Error::Conflict(
+                "invite another adult before deleting your account",
+            ));
+        }
+    }
+    Ok(Some(access))
+}
+
+pub(crate) async fn check_departure(pool: &PgPool, actor: Principal) -> Result<(), Error> {
+    let mut tx = personal(pool, actor).await?;
+    departure(&mut tx, actor.user_id).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub(crate) async fn depart(tx: &mut Transaction<'_, Postgres>, user: UserId) -> Result<(), Error> {
+    let Some(access) = departure(tx, user).await? else {
+        return Ok(());
+    };
+    sqlx::query("DELETE FROM household_members WHERE id = $1")
+        .bind(access.membership_id)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query(
+        "DELETE FROM households WHERE id = $1 AND NOT EXISTS
+                 (SELECT 1 FROM household_members WHERE household_id = $1)",
+    )
+    .bind(access.id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}

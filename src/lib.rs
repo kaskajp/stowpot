@@ -8,6 +8,7 @@ mod download;
 mod error;
 pub mod extraction;
 mod grants;
+mod households;
 mod idempotency;
 pub mod ids;
 pub mod image_enrichment;

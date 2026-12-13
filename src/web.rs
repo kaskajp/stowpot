@@ -1,3 +1,5 @@
+mod households;
+
 use crate::{
     apple::{self, AppleSignIn},
     asset_revisions,
@@ -175,7 +177,9 @@ pub fn router_with_sign_in(
         .route("/v1/tokens/{id}", delete(revoke_token))
         .route_service("/mcp", mcp);
     if apple.is_some() {
-        protected = protected.route("/v1/account", delete(delete_account));
+        protected = protected
+            .route("/v1/account", delete(delete_account))
+            .merge(households::routes());
     }
     let protected = protected
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))

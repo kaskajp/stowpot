@@ -229,6 +229,7 @@ impl PersonalAccounts {
                 "sign in again with the same personal account",
             ));
         }
+        crate::households::depart(&mut tx, principal.user_id).await?;
         sqlx::query("UPDATE users SET active = false WHERE workspace_id = $1")
             .bind(principal.workspace_id)
             .execute(&mut *tx)

@@ -396,3 +396,5 @@ async fn apple_endpoints(issuer: &TestIssuer) -> anyhow::Result<reqwest::Url> {
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     Ok(url)
 }
+
+mod households;

@@ -49,6 +49,19 @@ Each file and replacement reserves its declared original size until permanent pu
 
 Isolation is enforced by workspace-scoped API queries. Database and host operators have instance-wide access. Backups contain all workspaces, including session digests. Apply a backup expiry policy and reconcile deletions and revocations before restoring traffic.
 
+### Shared households
+
+Migration 24 adds shared planners separately from CMS workspaces. Deploy the migrated API before connecting a household client. The household routes are available with Apple sign-in enabled. They require a personal access token. A household never changes the workspace selected by a REST or MCP credential. The shared planner is a database document and consumes no file reservation.
+
+1. Call `GET /v1/household`. A 204 means the account can create a household or join one. A 200 includes the current `membership_id`, household name, roles and display names. An adult can also see pending invitation IDs.
+2. Create via `POST /v1/household` with `{"name":"Family","member_name":"Alex"}`. The creator is an adult. Each account can belong to one household at a time.
+3. An adult calls `POST /v1/household/{membership}/invitations` with `{"role":"child"}` or `{"role":"adult"}`. Treat the returned code as a secret. Whoever redeems it first gets that role. Send it privately to the intended person. Only its digest is stored. The code expires in 24 hours. An adult can cancel it via `DELETE /v1/household/{membership}/invitations/{id}`.
+4. The recipient signs in with their own account and sends `{"code":"…","member_name":"Sam"}` to `POST /v1/household/join`. The server consumes the invitation and creates membership in one transaction. Never put codes in URLs or logs.
+5. Use the caller’s own `membership_id` for `{membership}`. Both roles can read and replace the shared planner at `/v1/household/{membership}/planner`. GET returns `{"revision":0,"planner":null}` initially. PUT an object such as `{"expected_revision":0,"planner":{"tasks":[]}}`. The entire JSON request must fit in 96 KiB. Server-side membership and roles are independent of every field in this object. Clients validate the app-specific schema. A 409 requires reconciliation with a fresh read before another write.
+6. An adult can revoke another member’s access via `DELETE /v1/household/{membership}/members/{id}`. This invalidates outstanding invitations issued by that member. The shared planner stays intact. A rejoin gets a new membership ID, so a client must never reuse cached writes from an earlier membership. Offline copies may remain on devices.
+
+Deleting a personal account also removes its membership. If only children would remain, deletion returns 409 and another adult must join first. The check runs before contacting Apple and again in the deletion transaction. The last member’s account deletion also removes the empty household and its planner. Account deletion does not delete another member’s private data. Backups and offline caches require separate retention controls.
+
 ## Remote MCP authentication
 
 Local bearer credentials work with compatible REST and MCP clients over HTTPS. For OAuth clients, configure an issuer and set `STOWPOT_PUBLIC_URL`, `STOWPOT_OAUTH_ISSUER` and `STOWPOT_OAUTH_JWKS_URL`. Stowpot exposes OAuth protected-resource metadata at `/.well-known/oauth-protected-resource/mcp`. The external issuer supplies discovery, client setup and authorization.

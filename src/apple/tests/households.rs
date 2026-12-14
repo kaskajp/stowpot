@@ -1014,3 +1014,137 @@ async fn calendar_links_are_adult_managed_and_only_include_live_activities() -> 
     assert_eq!(app.client.get(&url).send().await?.status(), 404);
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database and OpenSSL"]
+async fn linking_a_device_combines_task_recipients_but_keeps_access_separate() -> anyhow::Result<()>
+{
+    let app = App::start().await?;
+    let owner = app.session("owner").await?;
+    let family = app.create_family(&owner).await?;
+    let person = member(&family);
+    let pairing = |challenge: &Value| {
+        app.household(&owner, Method::POST, &format!("/{person}/pairings"))
+            .json(&json!({"code":challenge["code"],"adult_name":"Tablet"}))
+    };
+    let first: Value = app.device("adult-pairing").send().await?.json().await?;
+    pairing(&first).send().await?.error_for_status()?;
+    let preview = app.preview(&first).send().await?.json().await?;
+    let device: Value = app
+        .claim(&first, &preview)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let id = device["user_id"].as_str().unwrap();
+    let planner = format!("/{person}/planner");
+    let tasks = json!([{"assigneeID":id.to_uppercase(),"reminder":{"memberIDs":[id,person.to_uppercase()],"minute":15}},{"title":"keep","assigneeID":person}]);
+    let write = |version: i64| {
+        app.household(&owner, Method::PUT, &planner)
+            .json(&json!({"expected_revision":version,"planner":{"tasks":tasks,"other":"keep"}}))
+    };
+    write(0).send().await?.error_for_status()?;
+    let link = |target: &str| {
+        app.client
+            .post(format!(
+                "{}/device/household/{id}/members/{id}/person",
+                app.base
+            ))
+            .bearer_auth(access(&device))
+            .json(&json!({"person_id":target}))
+    };
+    let stranger = app.session("elsewhere").await?;
+    let other = app.create_family(&stranger).await?;
+    assert_eq!(
+        link(member(&other)).send().await?.status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(link(id).send().await?.status(), StatusCode::CONFLICT);
+    link(person).send().await?.error_for_status()?;
+    assert_eq!(link(person).send().await?.status(), StatusCode::CONFLICT);
+    let read: Value = app
+        .household(&owner, Method::GET, &planner)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(read["revision"], 2);
+    assert_eq!(
+        read["planner"],
+        json!({"tasks":[{"assigneeID":person.to_uppercase(),"reminder":{"memberIDs":[person.to_uppercase()],"minute":15}},tasks[1]],"other":"keep"})
+    );
+    assert_eq!(write(1).send().await?.status(), StatusCode::CONFLICT);
+    let stale: Value = write(2).send().await?.error_for_status()?.json().await?;
+    assert_eq!(stale["planner"], read["planner"]);
+    let roster = || {
+        app.client
+            .get(format!("{}/device/household", app.base))
+            .bearer_auth(access(&device))
+    };
+    let legacy: Value = roster().send().await?.json().await?;
+    assert!(legacy["members"][1].get("device").is_none());
+    let home: Value = roster()
+        .header("Homepoint-People", "1")
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(home["membership_id"], id);
+    let tablet = home["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == id)
+        .unwrap();
+    assert_eq!(tablet["person_id"], person);
+    assert_eq!(tablet["person_name"], "Alex");
+    let child: Value = app.device("pairing").send().await?.json().await?;
+    let approve = |data: Value| {
+        app.household(&owner, Method::POST, &format!("/{person}/pairings"))
+            .json(&data)
+    };
+    assert_eq!(
+        approve(json!({"code":child["code"],"child_name":"Mini","person_id":person}))
+            .send()
+            .await?
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let next: Value = app.device("adult-pairing").send().await?.json().await?;
+    approve(json!({"code":next["code"],"adult_name":"Phone","person_id":person}))
+        .send()
+        .await?
+        .error_for_status()?;
+    let preview = app.preview(&next).send().await?.json().await?;
+    let second = app
+        .claim(&next, &preview)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    app.household(&owner, Method::DELETE, &format!("/{person}/members/{id}"))
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(roster().send().await?.status(), StatusCode::UNAUTHORIZED);
+    let remaining: Value = app
+        .client
+        .get(format!("{}/device/household", app.base))
+        .bearer_auth(access(&second))
+        .header("Homepoint-People", "1")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert!(
+        remaining["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == second["user_id"] && m["person_id"] == person)
+    );
+    Ok(())
+}

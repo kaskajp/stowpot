@@ -65,22 +65,33 @@ pub(crate) async fn start(pool: &PgPool, client: &str, role: Role) -> Result<Cha
     })
 }
 
+pub(crate) struct Assignment {
+    pub name: String,
+    pub role: Role,
+    pub person_id: Option<Uuid>,
+}
+
 pub(crate) async fn approve(
     pool: &PgPool,
     actor: Actor,
     membership: Uuid,
     client: &str,
     code: &str,
-    name: &str,
-    role: Role,
+    assignment: Assignment,
 ) -> Result<(), Error> {
-    let (mut tx, _) = actor.adult(pool, membership).await?;
+    let Assignment {
+        name,
+        role,
+        person_id,
+    } = assignment;
+    let (mut tx, access) = actor.adult(pool, membership).await?;
+    super::people::person_name(&mut tx, access.id, role, person_id).await?;
     let changed = sqlx::query(
-        "UPDATE household_pairings SET issuer_id = $1, child_name = $2
+        "UPDATE household_pairings SET issuer_id = $1, child_name = $2, person_id = $6
          WHERE client_id = $3 AND code_digest = $4 AND role = $5 AND issuer_id IS NULL AND expires_at > clock_timestamp()",
     )
-    .bind(membership).bind(label(name)?).bind(client).bind(digest(code))
-    .bind(role)
+    .bind(membership).bind(label(&name)?).bind(client).bind(digest(code))
+    .bind(role).bind(person_id)
     .execute(&mut *tx).await?;
     if changed.rows_affected() == 0 {
         return Err(Error::Conflict(
@@ -136,24 +147,25 @@ pub(crate) async fn claim(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or(INVALID)?;
-    let (name, role): (String, Role) = sqlx::query_as(
+    let (name, role, person): (String, Role, Option<Uuid>) = sqlx::query_as(
         "DELETE FROM household_pairings p USING household_members m
          WHERE p.id = $1 AND p.issuer_id = m.id AND m.household_id = $2 AND m.role = 'adult'
          AND (m.user_id IS NOT NULL OR m.refresh_until > clock_timestamp())
-         AND p.expires_at > clock_timestamp() RETURNING p.child_name,p.role",
+         AND p.expires_at > clock_timestamp() RETURNING p.child_name,p.role,p.person_id",
     )
     .bind(approval)
     .bind(household)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or(INVALID)?;
+    let person_name = super::people::person_name(&mut tx, household, role, person).await?;
     let id = Uuid::now_v7();
     let access_token = secret(ACCESS_PREFIX)?;
     let refresh_token = secret(REFRESH_PREFIX)?;
     let (expires_at, refresh_until) = sqlx::query_as(
         "INSERT INTO household_members (id, household_id, name, role, device_client,
-         access_digest, refresh_digest, expires_at, refresh_until)
-         VALUES ($1,$2,$3,$7,$4,$5,$6,now()+interval '15 minutes',now()+interval '30 days')
+         access_digest, refresh_digest, expires_at, refresh_until, person_id, person_name)
+         VALUES ($1,$2,$3,$7,$4,$5,$6,now()+interval '15 minutes',now()+interval '30 days',$8,$9)
          RETURNING expires_at, refresh_until",
     )
     .bind(id)
@@ -163,6 +175,8 @@ pub(crate) async fn claim(
     .bind(digest(&access_token))
     .bind(digest(&refresh_token))
     .bind(role)
+    .bind(person)
+    .bind(person_name)
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;

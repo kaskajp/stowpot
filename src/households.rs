@@ -1,6 +1,7 @@
 pub(crate) mod calendars;
 pub(crate) mod devices;
 pub(crate) mod notifications;
+pub(crate) mod people;
 
 use crate::{credentials::Principal, error::Error, ids::UserId};
 use chrono::{DateTime, Utc};
@@ -23,6 +24,12 @@ pub(crate) enum Role {
 #[derive(Serialize, FromRow)]
 struct Member {
     id: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    device: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    person_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    person_name: Option<String>,
     name: String,
     role: Role,
 }
@@ -180,7 +187,7 @@ async fn describe(tx: &mut Transaction<'_, Postgres>, access: Access) -> Result<
         .fetch_one(&mut **tx)
         .await?;
     let members = sqlx::query_as(
-        "SELECT id, name, role FROM household_members WHERE household_id = $1 ORDER BY id",
+        "SELECT id, name, role, device_client IS NOT NULL AS device, person_id, person_name FROM household_members WHERE household_id = $1 ORDER BY id",
     )
     .bind(access.id)
     .fetch_all(&mut **tx)
@@ -208,6 +215,17 @@ async fn describe(tx: &mut Transaction<'_, Postgres>, access: Access) -> Result<
         members,
         invitations,
     })
+}
+
+impl Household {
+    pub(crate) fn legacy_roster(mut self) -> Self {
+        for member in &mut self.members {
+            member.device = None;
+            member.person_id = None;
+            member.person_name = None;
+        }
+        self
+    }
 }
 
 pub(crate) async fn lookup(pool: &PgPool, actor: Principal) -> Result<Option<Household>, Error> {
@@ -453,7 +471,7 @@ pub(crate) async fn planner(
     edit: Option<(Edit, &PlannerEvents)>,
 ) -> Result<Planner, Error> {
     let (mut tx, access) = actor.access(pool, membership).await?;
-    let Some((edit, events)) = edit else {
+    let Some((mut edit, events)) = edit else {
         let planner = sqlx::query_as("SELECT revision, planner FROM households WHERE id = $1")
             .bind(access.id)
             .fetch_one(&mut *tx)
@@ -466,6 +484,7 @@ pub(crate) async fn planner(
             "expected a planner object and nonnegative revision",
         ));
     }
+    people::normalize(&mut tx, access.id, &mut edit.planner).await?;
     let planner = sqlx::query_as(
         "UPDATE households SET planner = $1, revision = revision + 1
         WHERE id = $2 AND revision = $3 RETURNING revision, planner",

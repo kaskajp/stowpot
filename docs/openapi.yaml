@@ -127,6 +127,7 @@ paths:
               properties:
                 code: { type: string, pattern: '^[a-f0-9]{12}$' }
                 adult_name: { $ref: '#/components/schemas/HouseholdName' }
+                person_id: { type: string, format: uuid }
                 child_name: { $ref: '#/components/schemas/HouseholdName' }
       responses:
         '204': { description: Pending approval is now cancellable as an invitation. }
@@ -186,6 +187,8 @@ paths:
   /v1/device/household:
     get:
       operationId: getDeviceHousehold
+      parameters:
+        - { name: Homepoint-People, in: header, description: Include device and person fields, schema: { type: string, enum: ['1'] } }
       security: [{ deviceToken: [] }]
       responses:
         '200': { $ref: '#/components/responses/Household' }
@@ -454,6 +457,29 @@ paths:
         '401': { $ref: '#/components/responses/Error' }
         '403': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
+  /v1/household/{membership}/members/{id}/person:
+    parameters:
+      - { $ref: '#/components/parameters/Membership' }
+      - { $ref: '#/components/parameters/ResourceId' }
+    post:
+      operationId: linkHouseholdDevice
+      summary: Assign a standalone paired device to a person with the same role
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [person_id]
+              properties:
+                person_id: { type: string, format: uuid }
+      responses:
+        '204': { description: Device linked and existing planner recipients combined. }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
   /v1/household/{membership}/members/{id}:
     parameters:
       - { $ref: '#/components/parameters/Membership' }
@@ -488,6 +514,7 @@ paths:
               properties:
                 code: { type: string, pattern: '^[a-f0-9]{12}$' }
                 adult_name: { $ref: '#/components/schemas/HouseholdName' }
+                person_id: { type: string, format: uuid }
                 child_name: { $ref: '#/components/schemas/HouseholdName' }
       responses:
         '204': { description: Pending approval is now cancellable as an invitation. }
@@ -540,6 +567,30 @@ paths:
         '401': { $ref: '#/components/responses/Error' }
         '403': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
+  /v1/device/household/{membership}/members/{id}/person:
+    parameters:
+      - { $ref: '#/components/parameters/Membership' }
+      - { $ref: '#/components/parameters/ResourceId' }
+    post:
+      security: [{ deviceToken: [] }]
+      operationId: device_linkHouseholdDevice
+      summary: Assign a standalone paired device to a person with the same role
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [person_id]
+              properties:
+                person_id: { type: string, format: uuid }
+      responses:
+        '204': { description: Device linked and existing planner recipients combined. }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
   /v1/device/household/{membership}/members/{id}:
     parameters:
       - { $ref: '#/components/parameters/Membership' }
@@ -1993,6 +2044,9 @@ components:
                     id: { type: string, format: uuid }
                     name: { $ref: '#/components/schemas/HouseholdName' }
                     role: { $ref: '#/components/schemas/HouseholdRole' }
+                    device: { type: boolean }
+                    person_id: { type: string, format: uuid }
+                    person_name: { $ref: '#/components/schemas/HouseholdName' }
               invitations:
                 type: array
                 items:

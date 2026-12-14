@@ -453,6 +453,12 @@ An authenticated member can wait at `GET /v1/household/{membership}/planner/chan
 
 Each API process wakes its own waiting readers after a successful write. Clients of another replica learn about the write at the next revision check. The response carries only the current revision. Read the planner through the normal membership checks and continue to send the expected revision on writes.
 
+## Household people
+
+Migration 29 preserves existing memberships. Device clients send the `Homepoint-People: 1` header on roster reads. Group members by `person_id` (defaults to the membership ID) and display `person_name` (defaults to the membership name). Keep the membership ID for authentication, revocation and private preferences.
+
+An adult can POST `{"person_id":"…"}` to `members/{device}/person` under their membership path, or include `person_id` when approving a pairing. Only standalone paired devices can be combined with another person of the same role in the household. Linking moves task assignments and explicit reminder recipients in one transaction. Each access can be revoked independently. Revocation does not split previously combined tasks.
+
 ## Private household notification settings
 
 Migration 27 adds per-membership choices. Use the same access token and membership as the planner at `/v1/household/{membership}/notifications` or `/v1/device/household/{membership}/notifications`. GET returns `{"todo":true,"reminder":true,"homework":true,"chore":true}` for a new member. PUT one change such as `{"kind":"homework","enabled":false}` and read the complete updated settings in the response.

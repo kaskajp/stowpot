@@ -35,8 +35,16 @@ pub(super) fn routes() -> Router<PgPool> {
 #[serde(deny_unknown_fields)]
 #[serde(untagged)]
 pub(super) enum Approval {
-    Child { code: String, child_name: String },
-    Adult { code: String, adult_name: String },
+    Child {
+        code: String,
+        child_name: String,
+        person_id: Option<Uuid>,
+    },
+    Adult {
+        code: String,
+        adult_name: String,
+        person_id: Option<Uuid>,
+    },
 }
 
 #[derive(Deserialize)]
@@ -78,9 +86,17 @@ pub(super) async fn approve(
     body: Result<Json<Approval>, JsonRejection>,
 ) -> Result<StatusCode, Error> {
     let Json(input) = body.map_err(json_error)?;
-    let (code, name, role) = match input {
-        Approval::Child { code, child_name } => (code, child_name, Role::Child),
-        Approval::Adult { code, adult_name } => (code, adult_name, Role::Adult),
+    let (code, name, role, person_id) = match input {
+        Approval::Child {
+            code,
+            child_name,
+            person_id,
+        } => (code, child_name, Role::Child, person_id),
+        Approval::Adult {
+            code,
+            adult_name,
+            person_id,
+        } => (code, adult_name, Role::Adult, person_id),
     };
     devices::approve(
         &pool,
@@ -88,8 +104,11 @@ pub(super) async fn approve(
         membership,
         &apple.accounts().client_id,
         &code,
-        &name,
-        role,
+        devices::Assignment {
+            name,
+            role,
+            person_id,
+        },
     )
     .await?;
     Ok(StatusCode::NO_CONTENT)
@@ -142,5 +161,11 @@ async fn lookup(
 ) -> Result<Json<Household>, Error> {
     devices::lookup(&pool, &apple.accounts().client_id, bearer(&headers)?)
         .await
-        .map(Json)
+        .map(|home| {
+            Json(if headers.contains_key("homepoint-people") {
+                home
+            } else {
+                home.legacy_roster()
+            })
+        })
 }

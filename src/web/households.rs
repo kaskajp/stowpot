@@ -42,6 +42,7 @@ pub(super) fn membership_routes() -> Router<PgPool> {
         .route("/{membership}/pairings", post(super::devices::approve))
         .route("/{membership}/invitations/{id}", delete(cancel))
         .route("/{membership}/members/{id}", delete(revoke))
+        .route("/{membership}/members/{id}/person", post(link_person))
 }
 
 impl<S: Send + Sync> FromRequestParts<S> for Actor {
@@ -130,6 +131,24 @@ async fn cancel(
     Path((membership, id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, Error> {
     households::cancel(&pool, actor, membership, id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersonLink {
+    person_id: Uuid,
+}
+
+async fn link_person(
+    State(pool): State<PgPool>,
+    Extension(events): Extension<PlannerEvents>,
+    actor: Actor,
+    Path((membership, device)): Path<(Uuid, Uuid)>,
+    body: Result<Json<PersonLink>, JsonRejection>,
+) -> Result<StatusCode, Error> {
+    let Json(input) = body.map_err(json_error)?;
+    households::people::link(&pool, actor, membership, device, input.person_id, &events).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

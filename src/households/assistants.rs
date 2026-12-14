@@ -51,7 +51,7 @@ pub(crate) async fn issue(
 ) -> Result<Connection, Error> {
     let (mut tx, access) = actor.adult(pool, membership).await?;
     let subject = input.subject.unwrap_or(membership);
-    if !matches!(input.client.as_str(), "chatgpt" | "claude") {
+    if !matches!(input.client.as_str(), "chatgpt" | "claude" | "t3") {
         return Err(Error::Invalid("unknown assistant"));
     }
     if subject != membership {

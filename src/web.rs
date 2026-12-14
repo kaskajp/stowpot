@@ -1,3 +1,4 @@
+mod assistants;
 mod devices;
 mod households;
 
@@ -204,6 +205,7 @@ pub fn router_with_sign_in(
                 "/v1/calendars/{file}",
                 get(households::calendar).layer(middleware::from_fn(no_store)),
             )
+            .merge(assistants::gateway())
             .merge(devices::routes())
             .merge(
                 Router::new()

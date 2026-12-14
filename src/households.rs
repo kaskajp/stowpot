@@ -1,3 +1,4 @@
+pub(crate) mod assistants;
 pub(crate) mod calendars;
 pub(crate) mod devices;
 pub(crate) mod notifications;
@@ -493,7 +494,7 @@ pub(crate) async fn planner(
     edit: Option<(Edit, &PlannerEvents)>,
 ) -> Result<Planner, Error> {
     let (mut tx, access) = actor.access(pool, membership).await?;
-    let Some((mut edit, events)) = edit else {
+    let Some((edit, events)) = edit else {
         let planner = sqlx::query_as("SELECT revision, planner FROM households WHERE id = $1")
             .bind(access.id)
             .fetch_one(&mut *tx)
@@ -501,25 +502,34 @@ pub(crate) async fn planner(
         tx.commit().await?;
         return Ok(planner);
     };
+    save_planner(tx, access.id, edit, events).await
+}
+
+async fn save_planner(
+    mut tx: Transaction<'_, Postgres>,
+    household: Uuid,
+    mut edit: Edit,
+    events: &PlannerEvents,
+) -> Result<Planner, Error> {
     if !edit.planner.is_object() || edit.expected_revision < 0 {
         return Err(Error::Invalid(
             "expected a planner object and nonnegative revision",
         ));
     }
-    people::normalize(&mut tx, access.id, &mut edit.planner).await?;
+    people::normalize(&mut tx, household, &mut edit.planner).await?;
     let planner = sqlx::query_as(
         "UPDATE households SET planner = $1, revision = revision + 1
         WHERE id = $2 AND revision = $3 RETURNING revision, planner",
     )
     .bind(edit.planner)
-    .bind(access.id)
+    .bind(household)
     .bind(edit.expected_revision)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or(Error::Conflict("planner revision changed"))?;
     tx.commit().await?;
     // No receiver means there are no active readers. Reconnecting clients check the stored revision.
-    let _ = events.0.send(access.id);
+    let _ = events.0.send(household);
     Ok(planner)
 }
 

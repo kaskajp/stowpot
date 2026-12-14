@@ -18,6 +18,12 @@ In Coolify, use the Docker Compose build strategy and assign an HTTPS domain to 
 
 Set `STOWPOT_PUBLIC_URL` to the external HTTPS origin for MCP host validation. The Caddy override defaults it to `https://${STOWPOT_DOMAIN}`. If you use an existing proxy, forward requests to the loopback port from a host proxy or to `stowpot:8080` from the Compose network. Preserve `Host`, `Authorization`, the MCP request headers and the standard range headers. Leave request and response streaming enabled. Disable proxy access logs that include media-grant paths when grants are enabled.
 
+## Homepoint planner gateway
+
+Migration 30 adds expiring assistant connections. The routes require Apple sign-in configuration and an explicit `STOWPOT_HOMEPOINT_GATEWAY_KEY` of 64 random hex digits. Leave it unset to keep both the app management routes and private gateway routes disabled. Only the API and separate Homepoint gateway need this secret. Keep it out of clients, logging and CMS tokens.
+
+The app manages connections at `/{membership}/assistants` under the account or paired-device household API. Adults can manage their own and child connections. Pending codes expire in ten minutes. A redeemed connection expires in 30 days or earlier upon disconnection or membership removal. The private gateway uses `/v1/homepoint/redeem` and `/v1/homepoint/connections/{grant}` with the service credential. Use direct requests to `stowpot:8080` on a private network or `127.0.0.1` with an explicit port. Public hosts and forwarded requests are rejected. Block these routes at any public proxy too. The gateway is trusted to validate planner commands and browser approvals. Stowpot rechecks the grant, membership, protected fields and expected planner revision. This feature is independent of the CMS MCP server.
+
 ## Personal workspaces with Sign in with Apple
 
 For a website, leave Apple settings empty. Bootstrap, existing tokens, invited OAuth users and shared content continue to use the default workspace. An upgrade from a single CMS marks its workspace as the default. Upgrade all API and worker processes before enabling registration.

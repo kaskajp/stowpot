@@ -36,6 +36,7 @@ pub(super) fn membership_routes() -> Router<PgPool> {
                 .layer(axum::middleware::from_fn(super::no_store)),
         )
         .route("/{membership}/calendar-links/{id}", delete(revoke_link))
+        .merge(super::assistants::management())
         .route("/{membership}/name", put(rename))
         .route("/{membership}/planner", get(read).put(write))
         .route("/{membership}/planner/changes/{revision}", get(changes))

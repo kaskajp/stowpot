@@ -199,14 +199,20 @@ pub fn router_with_sign_in(
         )
         .merge(protected);
     if apple.is_some() {
-        app = app.merge(devices::routes()).merge(
-            Router::new()
-                .route("/v1/auth/apple", post(apple_sign_in))
-                .route("/v1/auth/refresh", post(refresh_session))
-                .route("/v1/auth/logout", post(sign_out))
-                .layer(DefaultBodyLimit::max(24 * 1024))
-                .layer(middleware::from_fn(no_store)),
-        );
+        app = app
+            .route(
+                "/v1/calendars/{file}",
+                get(households::calendar).layer(middleware::from_fn(no_store)),
+            )
+            .merge(devices::routes())
+            .merge(
+                Router::new()
+                    .route("/v1/auth/apple", post(apple_sign_in))
+                    .route("/v1/auth/refresh", post(refresh_session))
+                    .route("/v1/auth/logout", post(sign_out))
+                    .layer(DefaultBodyLimit::max(24 * 1024))
+                    .layer(middleware::from_fn(no_store)),
+            );
     }
     if oauth.is_some() {
         app = app

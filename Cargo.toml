@@ -37,6 +37,7 @@ walkdir = "2.5"
 fs4 = "1.1.1"
 jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto"] }
 cfb = "0.17.0"
+chrono-tz = { version = "0.10", features = ["serde"] }
 
 [dev-dependencies]
 uuid = { version = "1", features = ["v4"] }

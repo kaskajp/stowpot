@@ -317,6 +317,100 @@ paths:
         '401': { $ref: '#/components/responses/Error' }
         '403': { $ref: '#/components/responses/Error' }
         '409': { $ref: '#/components/responses/Error' }
+  /v1/calendars/{file}:
+    get:
+      operationId: readActivityCalendar
+      summary: Read Homepoint activity titles, dates, times and repeat rules
+      description: The secret filename authorizes read-only access. Exclude these URLs from proxy logs.
+      security: []
+      parameters:
+        - { name: file, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: A subscribable iCalendar document
+          content:
+            text/calendar:
+              schema: { type: string }
+        '404': { $ref: '#/components/responses/Error' }
+  /v1/household/{membership}/calendar-links:
+    parameters:
+      - { $ref: '#/components/parameters/Membership' }
+    get:
+      operationId: listCalendarLinks
+      summary: List household subscriptions as an adult without revealing their secrets
+      responses:
+        '200':
+          description: Active links
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: '#/components/schemas/CalendarLink' } }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+    post:
+      operationId: createCalendarLink
+      summary: Issue one link per adult membership
+      responses:
+        '201':
+          description: The token is returned once. Append .ics and use as the filename at /v1/calendars/.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CalendarLink' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /v1/household/{membership}/calendar-links/{id}:
+    parameters:
+      - { $ref: '#/components/parameters/Membership' }
+      - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+    delete:
+      operationId: revokeCalendarLink
+      summary: Revoke a subscription in this household as an adult
+      responses:
+        '204': { description: Link revoked. }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /v1/device/household/{membership}/calendar-links:
+    parameters:
+      - { $ref: '#/components/parameters/Membership' }
+    get:
+      operationId: listDeviceCalendarLinks
+      security: [{ deviceToken: [] }]
+      summary: List household subscriptions as an adult without revealing their secrets
+      responses:
+        '200':
+          description: Active links
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: '#/components/schemas/CalendarLink' } }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+    post:
+      operationId: createDeviceCalendarLink
+      security: [{ deviceToken: [] }]
+      summary: Issue one link per adult membership
+      responses:
+        '201':
+          description: The token is returned once. Append .ics and use as the filename at /v1/calendars/.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CalendarLink' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /v1/device/household/{membership}/calendar-links/{id}:
+    parameters:
+      - { $ref: '#/components/parameters/Membership' }
+      - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+    delete:
+      operationId: revokeDeviceCalendarLink
+      security: [{ deviceToken: [] }]
+      summary: Revoke a subscription in this household as an adult
+      responses:
+        '204': { description: Link revoked. }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
   /v1/household/{membership}/invitations:
     parameters:
       - { $ref: '#/components/parameters/Membership' }
@@ -1976,6 +2070,13 @@ components:
                   uploaded_bytes: { type: integer, format: int64, description: The current committed offset for an upload_offset error. }
   schemas:
     HouseholdName: { type: string, minLength: 1, maxLength: 100 }
+    CalendarLink:
+      type: object
+      required: [id, issuer]
+      properties:
+        id: { type: string, format: uuid }
+        issuer: { type: string, format: uuid }
+        token: { type: string, pattern: '^hp_[0-9a-f]{64}$' }
     HouseholdRole: { type: string, enum: [adult, child] }
     ItemInput:
       type: object

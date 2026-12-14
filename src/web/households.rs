@@ -1,6 +1,7 @@
 use super::{Principal, json_error};
 use crate::{
     error::Error,
+    households::calendars::{self, Link},
     households::notifications::{Change, Preferences, preferences},
     households::{self, Actor, Edit, Household, Invitation, Planner, PlannerEvents, Role},
 };
@@ -28,6 +29,13 @@ pub(super) fn membership_routes() -> Router<PgPool> {
             "/{membership}/notifications",
             get(notifications).put(change_notification),
         )
+        .route(
+            "/{membership}/calendar-links",
+            get(links)
+                .post(issue)
+                .layer(axum::middleware::from_fn(super::no_store)),
+        )
+        .route("/{membership}/calendar-links/{id}", delete(revoke_link))
         .route("/{membership}/planner", get(read).put(write))
         .route("/{membership}/planner/changes/{revision}", get(changes))
         .route("/{membership}/invitations", post(invite))
@@ -131,6 +139,52 @@ async fn revoke(
     Path((membership, id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, Error> {
     households::revoke(&pool, actor, membership, id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(super) async fn calendar(
+    State(pool): State<PgPool>,
+    Path(file): Path<String>,
+) -> Result<Response, Error> {
+    let data = calendars::read(&pool, &file).await?;
+    Ok((
+        [
+            ("content-type", "text/calendar; charset=utf-8"),
+            ("content-disposition", "attachment; filename=Homepoint.ics"),
+            ("x-content-type-options", "nosniff"),
+            ("referrer-policy", "no-referrer"),
+            ("x-robots-tag", "noindex, nofollow"),
+        ],
+        data,
+    )
+        .into_response())
+}
+
+async fn links(
+    State(pool): State<PgPool>,
+    actor: Actor,
+    Path(membership): Path<Uuid>,
+) -> Result<Json<Vec<Link>>, Error> {
+    calendars::list(&pool, actor, membership).await.map(Json)
+}
+
+async fn issue(
+    State(pool): State<PgPool>,
+    actor: Actor,
+    Path(membership): Path<Uuid>,
+) -> Result<(StatusCode, Json<Link>), Error> {
+    Ok((
+        StatusCode::CREATED,
+        Json(calendars::issue(&pool, actor, membership).await?),
+    ))
+}
+
+async fn revoke_link(
+    State(pool): State<PgPool>,
+    actor: Actor,
+    Path((membership, id)): Path<(Uuid, Uuid)>,
+) -> Result<StatusCode, Error> {
+    calendars::revoke(&pool, actor, membership, id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

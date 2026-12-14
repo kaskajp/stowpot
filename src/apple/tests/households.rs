@@ -891,3 +891,126 @@ async fn notification_choices_belong_only_to_the_authenticated_membership() -> a
     );
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database and OpenSSL"]
+async fn calendar_links_are_adult_managed_and_only_include_live_activities() -> anyhow::Result<()> {
+    let app = App::start().await?;
+    let adult = app.session("parent").await?;
+    let family = app.create_family(&adult).await?;
+    let path = format!("/{}/calendar-links", member(&family));
+    let child = app.session("kid").await?;
+    let invitation = app.invitation(&adult, &family, "child").await?;
+    let joined: Value = app
+        .join_family(&child, &invitation)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let child_path = format!("/{}/calendar-links", member(&joined));
+    for method in [Method::GET, Method::POST] {
+        assert_eq!(
+            app.household(&child, method, &child_path)
+                .send()
+                .await?
+                .status(),
+            403
+        );
+    }
+    let issued = app
+        .household(&adult, Method::POST, &path)
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(issued.headers()["cache-control"], "no-store");
+    let link: Value = issued.json().await?;
+    let url = format!(
+        "{}/calendars/{}.ics",
+        app.base,
+        link["token"].as_str().unwrap()
+    );
+    assert_eq!(
+        app.household(&adult, Method::POST, &path)
+            .send()
+            .await?
+            .status(),
+        409
+    );
+    let list: Value = app
+        .household(&adult, Method::GET, &path)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(list, json!([{"id":link["id"],"issuer":member(&family)}]));
+    let day = json!({"year":2026,"month":12,"day":14});
+    let private = "DO NOT SHARE";
+    let activity = json!({"id":uuid::Uuid::new_v4(),"title":"Skate, jump;\r\nATTENDEE:trap","firstDay":day,"lastDay":day,
+        "time":{"start":"17:00","end":"18:00","zone":"Europe/Stockholm"},
+        "recurrence":{"frequency":"biweekly","until":{"year":2027,"month":4,"day":5},"skipped":[day]},
+        "packingItems":[private],"sourceNote":private});
+    let holiday = json!({"id":uuid::Uuid::new_v4(),"title":"Ö".repeat(90),"firstDay":day,"lastDay":{"year":2026,"month":12,"day":31}});
+    let planner = format!("/{}/planner", member(&family));
+    let write = |revision, activities: Value| {
+        app.household(&adult, Method::PUT, &planner).json(
+            &json!({"expected_revision":revision,"planner":{"activities":activities,
+            "calendarFeed":{"events":[private]},"tasks":[private],"recentlyDeleted":[private]}}),
+        )
+    };
+    write(0, json!([activity, holiday]))
+        .send()
+        .await?
+        .error_for_status()?;
+    let feed = app.client.get(&url).send().await?.error_for_status()?;
+    assert_eq!(
+        feed.headers()["content-type"],
+        "text/calendar; charset=utf-8"
+    );
+    assert_eq!(feed.headers()["cache-control"], "no-store");
+    let body = feed.text().await?;
+    assert!(!body.contains(private) && !body.contains("\nATTENDEE:"));
+    assert!(body.contains("SUMMARY:Skate\\, jump\\;\\nATTENDEE:trap\r\n"));
+    assert!(body.contains("DTSTART;TZID=Europe/Stockholm:20261214T170000\r\n"));
+    assert!(body.contains("RRULE:FREQ=WEEKLY;INTERVAL=2;UNTIL=20270405T215959Z\r\n"));
+    assert!(body.contains("EXDATE;TZID=Europe/Stockholm:20261214T170000\r\n"));
+    assert!(body.contains("DTEND;VALUE=DATE:20270101\r\n"));
+    assert!(body.split("\r\n").all(|line| line.len() <= 75));
+    assert!(body.replace("\r\n ", "").contains(&"Ö".repeat(90)));
+    write(1, json!([])).send().await?.error_for_status()?;
+    assert!(
+        !app.client
+            .get(&url)
+            .send()
+            .await?
+            .error_for_status()?
+            .text()
+            .await?
+            .contains("VEVENT")
+    );
+    let id = link["id"].as_str().unwrap();
+    let other = app.session("unrelated").await?;
+    let separate = app.create_family(&other).await?;
+    for (user, base) in [
+        (&child, child_path),
+        (&other, format!("/{}/calendar-links", member(&separate))),
+    ] {
+        assert!(
+            !app.household(user, Method::DELETE, &format!("{base}/{id}"))
+                .send()
+                .await?
+                .status()
+                .is_success()
+        );
+    }
+    assert_eq!(app.client.get(&url).send().await?.status(), 200);
+    assert_eq!(
+        app.household(&adult, Method::DELETE, &format!("{path}/{id}"))
+            .send()
+            .await?
+            .status(),
+        204
+    );
+    assert_eq!(app.client.get(&url).send().await?.status(), 404);
+    Ok(())
+}

@@ -289,6 +289,28 @@ pub(crate) async fn create(
     enroll(tx, actor.user_id, id, member_name, Role::Adult).await
 }
 
+pub(crate) async fn rename(
+    pool: &PgPool,
+    actor: Actor,
+    membership: Uuid,
+    expected_name: &str,
+    name: &str,
+) -> Result<Household, Error> {
+    let (mut tx, access) = actor.adult(pool, membership).await?;
+    let updated = sqlx::query("UPDATE households SET name = $1 WHERE id = $2 AND name IN ($3, $1)")
+        .bind(label(name)?)
+        .bind(access.id)
+        .bind(expected_name)
+        .execute(&mut *tx)
+        .await?;
+    if updated.rows_affected() == 0 {
+        return Err(Error::Conflict("household name changed"));
+    }
+    let household = describe(&mut tx, access).await?;
+    tx.commit().await?;
+    Ok(household)
+}
+
 pub(crate) async fn invite(
     pool: &PgPool,
     actor: Actor,

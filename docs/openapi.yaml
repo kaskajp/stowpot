@@ -457,6 +457,24 @@ paths:
         '401': { $ref: '#/components/responses/Error' }
         '403': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
+  /v1/household/{membership}/name:
+    parameters:
+      - { $ref: '#/components/parameters/Membership' }
+    put:
+      operationId: renameHousehold
+      summary: Rename the household as an adult using its observed name
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RenameHousehold'
+      responses:
+        '200': { $ref: '#/components/responses/Household' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
   /v1/household/{membership}/members/{id}/person:
     parameters:
       - { $ref: '#/components/parameters/Membership' }
@@ -567,6 +585,25 @@ paths:
         '401': { $ref: '#/components/responses/Error' }
         '403': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
+  /v1/device/household/{membership}/name:
+    parameters:
+      - { $ref: '#/components/parameters/Membership' }
+    put:
+      security: [{ deviceToken: [] }]
+      operationId: device_renameHousehold
+      summary: Rename the household as an adult using its observed name
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RenameHousehold'
+      responses:
+        '200': { $ref: '#/components/responses/Household' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
   /v1/device/household/{membership}/members/{id}/person:
     parameters:
       - { $ref: '#/components/parameters/Membership' }
@@ -2123,6 +2160,13 @@ components:
                   field: { type: string, description: The field key for an invalid_field error. }
                   uploaded_bytes: { type: integer, format: int64, description: The current committed offset for an upload_offset error. }
   schemas:
+    RenameHousehold:
+      type: object
+      additionalProperties: false
+      required: [expected_name, name]
+      properties:
+        expected_name: { $ref: '#/components/schemas/HouseholdName' }
+        name: { $ref: '#/components/schemas/HouseholdName' }
     HouseholdName: { type: string, minLength: 1, maxLength: 100 }
     CalendarLink:
       type: object

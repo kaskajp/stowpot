@@ -10,7 +10,7 @@ use axum::{
     extract::{FromRequestParts, Path, State, rejection::JsonRejection},
     http::{StatusCode, request::Parts},
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
 };
 use serde::Deserialize;
 use sqlx::PgPool;
@@ -36,6 +36,7 @@ pub(super) fn membership_routes() -> Router<PgPool> {
                 .layer(axum::middleware::from_fn(super::no_store)),
         )
         .route("/{membership}/calendar-links/{id}", delete(revoke_link))
+        .route("/{membership}/name", put(rename))
         .route("/{membership}/planner", get(read).put(write))
         .route("/{membership}/planner/changes/{revision}", get(changes))
         .route("/{membership}/invitations", post(invite))
@@ -101,6 +102,25 @@ async fn create(
     let Json(input) = body.map_err(json_error)?;
     let result = households::create(&pool, actor, &input.name, &input.member_name).await?;
     Ok((StatusCode::CREATED, Json(result)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Rename {
+    expected_name: String,
+    name: String,
+}
+
+async fn rename(
+    State(pool): State<PgPool>,
+    actor: Actor,
+    Path(membership): Path<Uuid>,
+    body: Result<Json<Rename>, JsonRejection>,
+) -> Result<Json<Household>, Error> {
+    let Json(input) = body.map_err(json_error)?;
+    households::rename(&pool, actor, membership, &input.expected_name, &input.name)
+        .await
+        .map(Json)
 }
 
 async fn join(

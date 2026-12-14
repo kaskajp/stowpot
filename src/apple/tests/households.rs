@@ -46,6 +46,85 @@ fn member(household: &Value) -> &str {
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database and OpenSSL"]
+async fn only_adults_can_rename_their_household_without_changing_the_planner() -> anyhow::Result<()>
+{
+    let app = App::start().await?;
+    let adult = app.session("adult").await?;
+    let child = app.session("child").await?;
+    let family = app.create_family(&adult).await?;
+    let invitation = app.invitation(&adult, &family, "child").await?;
+    let joined: Value = app
+        .join_family(&child, &invitation)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let rename = |user: &Value, home: &Value, name: &str| {
+        app.household(user, Method::PUT, &format!("/{}/name", member(home)))
+            .json(&json!({"expected_name":"Family","name":name}))
+    };
+    assert_eq!(
+        rename(&child, &joined, "New").send().await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        rename(&adult, &joined, "New").send().await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    for invalid in ["   ", "a\nb", &"å".repeat(101)] {
+        assert_eq!(
+            rename(&adult, &family, invalid).send().await?.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let path = format!("/{}/planner", member(&family));
+    let before: Value = app
+        .household(&adult, Method::PUT, &path)
+        .json(&json!({"expected_revision":0,"planner":{"tasks":["Milk"]}}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let updated: Value = rename(&adult, &family, "  Vårt hem  ")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(updated["name"], "Vårt hem");
+    assert_eq!(updated["id"], family["id"]);
+    assert_eq!(updated["members"], joined["members"]);
+    rename(&adult, &family, "Vårt hem")
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(
+        rename(&adult, &family, "Stale edit").send().await?.status(),
+        StatusCode::CONFLICT
+    );
+    let read: Value = app
+        .household(&child, Method::GET, "")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(read["name"], "Vårt hem");
+    let after: Value = app
+        .household(&adult, Method::GET, &path)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(after, before);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database and OpenSSL"]
 async fn sharing_only_opens_the_planner_and_revocation_fences_old_devices() -> anyhow::Result<()> {
     let app = App::start().await?;
     let adult = app.session("alice").await?;

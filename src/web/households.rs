@@ -44,6 +44,10 @@ pub(super) fn membership_routes() -> Router<PgPool> {
                 .layer(axum::middleware::from_fn(super::no_store)),
         )
         .route(
+            "/{membership}/emergency",
+            put(emergency).layer(axum::middleware::from_fn(super::no_store)),
+        )
+        .route(
             "/{membership}/cars",
             put(cars).layer(axum::middleware::from_fn(super::no_store)),
         )
@@ -291,6 +295,17 @@ async fn change_notification(
 ) -> Result<Json<Preferences>, Error> {
     let Json(change) = body.map_err(json_error)?;
     preferences(&pool, actor, membership, Some(change))
+        .await
+        .map(Json)
+}
+
+async fn emergency(
+    State(pool): State<PgPool>,
+    actor: Actor,
+    Path(membership): Path<Uuid>,
+    body: Result<Json<crate::households::emergency::Command>, JsonRejection>,
+) -> Result<Json<serde_json::Value>, Error> {
+    households::emergency::execute(&pool, actor, membership, body.map_err(json_error)?.0)
         .await
         .map(Json)
 }

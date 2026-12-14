@@ -229,6 +229,15 @@ async fn authorize(pool: &PgPool, grant: Uuid) -> Result<Authorized<'_>, Error> 
     })
 }
 
+pub(crate) async fn emergency(
+    pool: &PgPool,
+    grant: Uuid,
+    command: super::emergency::Command,
+) -> Result<serde_json::Value, Error> {
+    let access = authorize(pool, grant).await?;
+    super::emergency::run(access.tx, access.id, access.role, command).await
+}
+
 pub(crate) async fn cars(
     pool: &PgPool,
     grant: Uuid,

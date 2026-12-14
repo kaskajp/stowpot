@@ -2,6 +2,7 @@ pub(crate) mod assistants;
 pub(crate) mod calendars;
 pub(crate) mod cars;
 pub(crate) mod devices;
+pub(crate) mod emergency;
 pub(crate) mod inventory;
 pub(crate) mod notifications;
 pub(crate) mod people;

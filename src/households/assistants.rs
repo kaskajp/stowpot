@@ -141,25 +141,13 @@ pub(crate) async fn planner(
     grant: Uuid,
     edit: Option<(Edit, &PlannerEvents)>,
 ) -> Result<Context, Error> {
-    let mut tx = pool.begin().await?;
-    let (id, household): (Uuid, String) = sqlx::query_as(
-        "SELECT h.id,h.name FROM households h JOIN household_members m ON m.household_id=h.id
-         JOIN household_assistants g ON g.issuer=m.id WHERE g.id=$1 FOR UPDATE OF h",
-    )
-    .bind(grant)
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or(Error::Unauthenticated)?;
-    let (role,person): (Role,Uuid) = sqlx::query_as(
-        "SELECT s.role,coalesce(s.person_id,s.id) FROM household_assistants g
-         JOIN household_members m ON g.issuer=m.id JOIN household_members s ON g.subject=s.id
-         LEFT JOIN personal_accounts a ON m.user_id=a.user_id LEFT JOIN personal_accounts b ON s.user_id=b.user_id
-         WHERE g.id=$1 AND g.code_digest IS NULL AND g.expires_at>clock_timestamp()
-         AND m.household_id=$2 AND s.household_id=$2 AND m.role='adult' AND (s.id=m.id OR s.role='child')
-         AND a.deletion_requested_at IS NULL AND b.deletion_requested_at IS NULL
-         AND (m.user_id IS NOT NULL OR m.refresh_until>clock_timestamp())
-         AND (s.user_id IS NOT NULL OR s.refresh_until>clock_timestamp()) FOR SHARE OF g,m,s")
-        .bind(grant).bind(id).fetch_optional(&mut *tx).await?.ok_or(Error::Unauthenticated)?;
+    let Authorized {
+        mut tx,
+        id,
+        household,
+        role,
+        person,
+    } = authorize(pool, grant).await?;
     let people = sqlx::query_as(
         "SELECT DISTINCT coalesce(person_id,id) AS id,coalesce(person_name,name) AS name
         FROM household_members WHERE household_id=$1 ORDER BY 1",
@@ -202,4 +190,53 @@ pub(crate) async fn planner(
         people,
         household,
     })
+}
+
+struct Authorized<'a> {
+    tx: sqlx::Transaction<'a, sqlx::Postgres>,
+    id: Uuid,
+    household: String,
+    role: Role,
+    person: Uuid,
+}
+
+async fn authorize(pool: &PgPool, grant: Uuid) -> Result<Authorized<'_>, Error> {
+    let mut tx = pool.begin().await?;
+    let (id, household): (Uuid, String) = sqlx::query_as(
+        "SELECT h.id,h.name FROM households h JOIN household_members m ON m.household_id=h.id
+         JOIN household_assistants g ON g.issuer=m.id WHERE g.id=$1 FOR UPDATE OF h",
+    )
+    .bind(grant)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(Error::Unauthenticated)?;
+    let (role,person): (Role,Uuid) = sqlx::query_as(
+        "SELECT s.role,coalesce(s.person_id,s.id) FROM household_assistants g
+         JOIN household_members m ON g.issuer=m.id JOIN household_members s ON g.subject=s.id
+         LEFT JOIN personal_accounts a ON m.user_id=a.user_id LEFT JOIN personal_accounts b ON s.user_id=b.user_id
+         WHERE g.id=$1 AND g.code_digest IS NULL AND g.expires_at>clock_timestamp()
+         AND m.household_id=$2 AND s.household_id=$2 AND m.role='adult' AND (s.id=m.id OR s.role='child')
+         AND a.deletion_requested_at IS NULL AND b.deletion_requested_at IS NULL
+         AND (m.user_id IS NOT NULL OR m.refresh_until>clock_timestamp())
+         AND (s.user_id IS NOT NULL OR s.refresh_until>clock_timestamp()) FOR SHARE OF g,m,s")
+        .bind(grant).bind(id).fetch_optional(&mut *tx).await?.ok_or(Error::Unauthenticated)?;
+    Ok(Authorized {
+        tx,
+        id,
+        household,
+        role,
+        person,
+    })
+}
+
+pub(crate) async fn inventory(
+    pool: &PgPool,
+    grant: Uuid,
+    command: super::inventory::Command,
+) -> Result<serde_json::Value, Error> {
+    let access = authorize(pool, grant).await?;
+    if access.role != Role::Adult {
+        return Err(Error::Forbidden("adult inventory only"));
+    }
+    super::inventory::run(access.tx, access.id, command).await
 }

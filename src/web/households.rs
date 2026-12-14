@@ -37,6 +37,12 @@ pub(super) fn membership_routes() -> Router<PgPool> {
         )
         .route("/{membership}/calendar-links/{id}", delete(revoke_link))
         .merge(super::assistants::management())
+        .route(
+            "/{membership}/inventory",
+            put(inventory)
+                .layer(axum::extract::DefaultBodyLimit::max(12 * 1024 * 1024))
+                .layer(axum::middleware::from_fn(super::no_store)),
+        )
         .route("/{membership}/name", put(rename))
         .route("/{membership}/planner", get(read).put(write))
         .route("/{membership}/planner/changes/{revision}", get(changes))
@@ -281,6 +287,17 @@ async fn change_notification(
 ) -> Result<Json<Preferences>, Error> {
     let Json(change) = body.map_err(json_error)?;
     preferences(&pool, actor, membership, Some(change))
+        .await
+        .map(Json)
+}
+
+async fn inventory(
+    State(pool): State<PgPool>,
+    actor: Actor,
+    Path(membership): Path<Uuid>,
+    body: Result<Json<households::inventory::Command>, JsonRejection>,
+) -> Result<Json<serde_json::Value>, Error> {
+    households::inventory::execute(&pool, actor, membership, body.map_err(json_error)?.0)
         .await
         .map(Json)
 }

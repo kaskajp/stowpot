@@ -44,6 +44,10 @@ pub(super) fn gateway() -> Router<PgPool> {
             "/v1/homepoint/connections/{grant}/inventory",
             axum::routing::put(inventory).layer(DefaultBodyLimit::max(12 * 1024 * 1024)),
         )
+        .route(
+            "/v1/homepoint/connections/{grant}/cars",
+            axum::routing::put(cars),
+        )
         .route("/v1/homepoint/connections/{grant}", get(read).put(write))
         .route_layer(middleware::from_fn(
             move |headers: HeaderMap, request: axum::extract::Request, next: middleware::Next| {
@@ -120,6 +124,17 @@ async fn write(
     body: Result<Json<Edit>, JsonRejection>,
 ) -> Result<Json<Context>, Error> {
     assistants::planner(&pool, grant, Some((body.map_err(json_error)?.0, &events)))
+        .await
+        .map(Json)
+}
+
+async fn cars(
+    State(pool): State<PgPool>,
+    Extension(events): Extension<PlannerEvents>,
+    Path(grant): Path<Uuid>,
+    body: Result<Json<crate::households::cars::Command>, JsonRejection>,
+) -> Result<Json<serde_json::Value>, Error> {
+    assistants::cars(&pool, grant, body.map_err(json_error)?.0, &events)
         .await
         .map(Json)
 }

@@ -43,6 +43,10 @@ pub(super) fn membership_routes() -> Router<PgPool> {
                 .layer(axum::extract::DefaultBodyLimit::max(12 * 1024 * 1024))
                 .layer(axum::middleware::from_fn(super::no_store)),
         )
+        .route(
+            "/{membership}/cars",
+            put(cars).layer(axum::middleware::from_fn(super::no_store)),
+        )
         .route("/{membership}/name", put(rename))
         .route("/{membership}/planner", get(read).put(write))
         .route("/{membership}/planner/changes/{revision}", get(changes))
@@ -289,6 +293,24 @@ async fn change_notification(
     preferences(&pool, actor, membership, Some(change))
         .await
         .map(Json)
+}
+
+async fn cars(
+    State(pool): State<PgPool>,
+    Extension(events): Extension<PlannerEvents>,
+    actor: Actor,
+    Path(membership): Path<Uuid>,
+    body: Result<Json<crate::households::cars::Command>, JsonRejection>,
+) -> Result<Json<serde_json::Value>, Error> {
+    households::cars::execute(
+        &pool,
+        actor,
+        membership,
+        body.map_err(json_error)?.0,
+        &events,
+    )
+    .await
+    .map(Json)
 }
 
 async fn inventory(

@@ -51,6 +51,9 @@ pub(crate) async fn link(
         .bind(name)
         .execute(&mut *tx)
         .await?;
+    sqlx::query("UPDATE household_cars SET car = car || jsonb_build_object('person',$3::uuid,'revision',(car->>'revision')::bigint+1)
+        WHERE household_id=$1 AND car->>'person'=$2")
+        .bind(access.id).bind(device.to_string()).bind(person).execute(&mut *tx).await?;
     let planner: Option<Value> = sqlx::query_scalar("SELECT planner FROM households WHERE id=$1")
         .bind(access.id)
         .fetch_one(&mut *tx)

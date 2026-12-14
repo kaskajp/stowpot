@@ -229,6 +229,19 @@ async fn authorize(pool: &PgPool, grant: Uuid) -> Result<Authorized<'_>, Error> 
     })
 }
 
+pub(crate) async fn cars(
+    pool: &PgPool,
+    grant: Uuid,
+    command: super::cars::Command,
+    events: &PlannerEvents,
+) -> Result<serde_json::Value, Error> {
+    let access = authorize(pool, grant).await?;
+    if access.role != Role::Adult {
+        return Err(Error::Forbidden("adult cars only"));
+    }
+    super::cars::run(access.tx, access.id, command, events).await
+}
+
 pub(crate) async fn inventory(
     pool: &PgPool,
     grant: Uuid,

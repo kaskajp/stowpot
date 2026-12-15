@@ -4,10 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "stowpot"
-version = "0.1.0"
+version = "0.1.1"
 description = "Python client for the Stowpot REST API"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "AGPL-3.0-only"
 license-files = ["LICENSE"]
 dependencies = []
+
+[project.urls]
+Homepage = "https://stowpot.com/"
+Documentation = "https://stowpot.com/docs/sdks#python"
+Source = "https://github.com/kaskajp/stowpot/tree/develop/sdks/python"

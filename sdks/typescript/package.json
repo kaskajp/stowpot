@@ -1,8 +1,14 @@
 {
   "name": "@stowpot/client",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
   "description": "TypeScript client for the Stowpot REST API",
+  "homepage": "https://stowpot.com/docs/sdks#typescript",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kaskajp/stowpot.git",
+    "directory": "sdks/typescript"
+  },
   "license": "AGPL-3.0-only",
   "engines": { "node": ">=20" },
   "exports": { ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" } },

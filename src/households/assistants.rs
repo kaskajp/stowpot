@@ -262,3 +262,12 @@ pub(crate) async fn inventory(
     }
     super::inventory::run(access.tx, access.id, command).await
 }
+
+pub(crate) async fn files(
+    pool: &PgPool,
+    grant: Uuid,
+    command: super::files::Command,
+) -> Result<serde_json::Value, Error> {
+    let access = authorize(pool, grant).await?;
+    super::files::run(access.tx, access.id, access.role, command).await
+}

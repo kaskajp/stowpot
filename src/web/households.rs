@@ -44,6 +44,12 @@ pub(super) fn membership_routes() -> Router<PgPool> {
                 .layer(axum::middleware::from_fn(super::no_store)),
         )
         .route(
+            "/{membership}/files",
+            put(files)
+                .layer(axum::extract::DefaultBodyLimit::max(12 * 1024 * 1024))
+                .layer(axum::middleware::from_fn(super::no_store)),
+        )
+        .route(
             "/{membership}/emergency",
             put(emergency).layer(axum::middleware::from_fn(super::no_store)),
         )
@@ -335,6 +341,17 @@ async fn inventory(
     body: Result<Json<households::inventory::Command>, JsonRejection>,
 ) -> Result<Json<serde_json::Value>, Error> {
     households::inventory::execute(&pool, actor, membership, body.map_err(json_error)?.0)
+        .await
+        .map(Json)
+}
+
+async fn files(
+    State(pool): State<PgPool>,
+    actor: Actor,
+    Path(membership): Path<Uuid>,
+    body: Result<Json<households::files::Command>, JsonRejection>,
+) -> Result<Json<serde_json::Value>, Error> {
+    households::files::execute(&pool, actor, membership, body.map_err(json_error)?.0)
         .await
         .map(Json)
 }

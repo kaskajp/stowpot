@@ -24,6 +24,7 @@ const FIELDS: &[&str] = &[
     "bought",
     "cost",
     "warranty",
+    "warrantyEnd",
     "sale",
     "related",
     "tags",
@@ -35,6 +36,8 @@ const FIELDS: &[&str] = &[
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Command {
+    Values,
+    Warranties,
     List {
         after: Option<Uuid>,
     },
@@ -77,6 +80,42 @@ pub(super) async fn run(
     command: Command,
 ) -> Result<Value, Error> {
     let id = match command {
+        Command::Values => {
+            let rows: Vec<(Option<String>,Option<String>,Option<String>)> = sqlx::query_as(
+                "SELECT coalesce(r.fields->>'name',i.fields->>'room'), i.fields->>'category', i.fields->>'cost'
+                 FROM household_inventory i LEFT JOIN household_inventory r
+                 ON r.household_id=i.household_id AND r.id::text=i.fields->>'room_id' AND r.fields->>'kind'='room'
+                 WHERE i.household_id=$1 AND NOT i.archived AND coalesce(i.fields->>'kind','item')='item'")
+                .bind(home).fetch_all(&mut *tx).await?;
+            let mut rooms = BTreeMap::<String, i64>::new();
+            let mut categories = BTreeMap::<String, i64>::new();
+            let mut total = 0i64;
+            let mut missing = 0;
+            for (room, category, cost) in rows {
+                let Some(amount) = cost.as_deref().and_then(ore) else {
+                    missing += 1;
+                    continue;
+                };
+                total = total
+                    .checked_add(amount)
+                    .ok_or(Error::Invalid("inventory total too large"))?;
+                *rooms.entry(room.unwrap_or_default()).or_default() += amount;
+                *categories.entry(category.unwrap_or_default()).or_default() += amount;
+            }
+            return Ok(
+                json!({"rooms":rooms,"categories":categories,"total":total,"missing":missing}),
+            );
+        }
+        Command::Warranties => {
+            let items:Vec<Value>=sqlx::query_scalar(
+                "SELECT jsonb_build_object('id',id,'expiry',expiry) FROM (
+                    SELECT id,coalesce(fields->>'warrantyEnd',fields->>'warranty') AS expiry
+                    FROM household_inventory WHERE household_id=$1 AND NOT archived AND coalesce(fields->>'kind','item')='item'
+                 ) w WHERE expiry ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' AND expiry>=to_char(current_date-1,'YYYY-MM-DD')
+                 ORDER BY expiry,id LIMIT 512")
+                .bind(home).fetch_all(&mut *tx).await?;
+            return Ok(json!({"items":items}));
+        }
         Command::List { after } => {
             let rows: Vec<Value> = sqlx::query_scalar("SELECT item FROM household_inventory_records i WHERE i.household_id=$1 AND ($2::uuid IS NULL OR i.id>$2) ORDER BY i.id LIMIT 51")
             .bind(home)
@@ -103,6 +142,12 @@ pub(super) async fn run(
             archived,
             fields,
         } => {
+            if fields
+                .get("warrantyEnd")
+                .is_some_and(|v| v.len() != 10 || v.parse::<chrono::NaiveDate>().is_err())
+            {
+                return Err(Error::Invalid("invalid warranty expiry"));
+            }
             for key in ["room_id", "container_id"] {
                 if let Some(value) = fields.get(key) {
                     let linked = Uuid::parse_str(value)
@@ -159,21 +204,7 @@ pub(super) async fn run(
             name,
             data,
         } => {
-            if name.trim().is_empty()
-                || name.len() > 255
-                || name.contains(['/', '\\'])
-                || name.chars().any(char::is_control)
-                || matches!(name.as_str(), "." | "..")
-            {
-                return Err(Error::Invalid("invalid filename"));
-            }
-            let bytes = STANDARD
-                .decode(data)
-                .map_err(|_| Error::Invalid("invalid attachment"))?;
-            if bytes.is_empty() || bytes.len() > MAX_FILE {
-                return Err(Error::Invalid("invalid attachment size"));
-            }
-            let digest = format!("{:x}", Sha256::digest(&bytes));
+            let (bytes, digest) = decode_attachment(&name, data)?;
             let changed = sqlx::query(
                 "UPDATE household_inventory SET revision=revision+1
                  WHERE household_id=$1 AND id=$2 AND revision=$3 AND
@@ -240,4 +271,68 @@ async fn attachment(
     .fetch_optional(&mut **tx)
     .await?
     .ok_or(Error::NotFound)
+}
+
+pub(super) fn decode_attachment(name: &str, data: String) -> Result<(Vec<u8>, String), Error> {
+    if name.trim().is_empty()
+        || name.len() > 255
+        || name.contains(['/', '\\'])
+        || name.chars().any(char::is_control)
+        || matches!(name, "." | "..")
+    {
+        return Err(Error::Invalid("invalid filename"));
+    }
+    let bytes = STANDARD
+        .decode(data)
+        .map_err(|_| Error::Invalid("invalid attachment"))?;
+    if bytes.is_empty() || bytes.len() > MAX_FILE {
+        return Err(Error::Invalid("invalid attachment size"));
+    }
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    Ok((bytes, digest))
+}
+
+fn ore(price: &str) -> Option<i64> {
+    let lower = price.trim().to_ascii_lowercase();
+    let number = lower
+        .strip_suffix("sek")
+        .or_else(|| lower.strip_suffix("kr"))
+        .unwrap_or(&lower)
+        .trim_end();
+    let mut parts = number.split([',', '.']);
+    let mut groups = parts.next()?.split([' ', '\u{a0}', '\u{202f}']);
+    let mut whole = groups.next()?.to_owned();
+    if whole.is_empty() || !whole.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    for group in groups {
+        if group.len() != 3 || !group.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        whole.push_str(group);
+    }
+    let fraction = parts.next().unwrap_or("");
+    if parts.next().is_some() || fraction.len() > 2 || !fraction.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    format!("{whole}{fraction:0<2}").parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn costs_are_summed_in_ore_without_guessing_other_currencies() {
+        for (price, amount) in [
+            ("1 299,50 kr", 129950),
+            ("27.5 SEK", 2750),
+            ("99", 9900),
+            ("0", 0),
+        ] {
+            assert_eq!(super::ore(price), Some(amount));
+        }
+        for price in ["3 USD", "20 / month", "1,250", "-50", "1 2", ""] {
+            assert_eq!(super::ore(price), None);
+        }
+    }
 }

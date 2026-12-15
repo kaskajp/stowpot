@@ -173,7 +173,7 @@ impl Car {
         }
         if let Some(i) = index {
             let existing = &tasks[i];
-            for key in ["projectID", "labelIDs", "checklist"] {
+            for key in ["projectID", "labelIDs", "checklist", "parentID"] {
                 if let Some(value) = existing.get(key) {
                     row[key] = value.clone();
                 }

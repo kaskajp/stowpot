@@ -45,6 +45,10 @@ pub(super) fn gateway() -> Router<PgPool> {
             axum::routing::put(inventory).layer(DefaultBodyLimit::max(12 * 1024 * 1024)),
         )
         .route(
+            "/v1/homepoint/connections/{grant}/files",
+            axum::routing::put(files).layer(DefaultBodyLimit::max(12 * 1024 * 1024)),
+        )
+        .route(
             "/v1/homepoint/connections/{grant}/emergency",
             axum::routing::put(emergency),
         )
@@ -159,6 +163,16 @@ async fn inventory(
     body: Result<Json<crate::households::inventory::Command>, JsonRejection>,
 ) -> Result<Json<serde_json::Value>, Error> {
     assistants::inventory(&pool, grant, body.map_err(json_error)?.0)
+        .await
+        .map(Json)
+}
+
+async fn files(
+    State(pool): State<PgPool>,
+    Path(grant): Path<Uuid>,
+    body: Result<Json<crate::households::files::Command>, JsonRejection>,
+) -> Result<Json<serde_json::Value>, Error> {
+    assistants::files(&pool, grant, body.map_err(json_error)?.0)
         .await
         .map(Json)
 }

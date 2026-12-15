@@ -21,6 +21,35 @@ enum Kind {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+struct InsuranceLink {
+    label: String,
+    url: String,
+}
+
+impl InsuranceLink {
+    fn valid(&self) -> bool {
+        let Some(address) = self.url.strip_prefix("https://") else {
+            return false;
+        };
+        let host = address.split(['/', '?', '#']).next().unwrap_or_default();
+        !host.is_empty()
+            && host.is_ascii()
+            && !host.contains(['@', '%'])
+            && self.label.len() <= 100
+            && self.label.trim() == self.label
+            && !self.label.contains(char::is_control)
+            && self.url.len() <= 2048
+            && !self
+                .url
+                .contains(['\\', '<', '>', '"', '{', '}', '|', '^', '`'])
+            && !self.url.contains(char::is_whitespace)
+            && !self.url.contains(char::is_control)
+            && reqwest::Url::parse(&self.url).is_ok_and(|url| url.has_host())
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Entry {
     id: Uuid,
     revision: i64,
@@ -34,6 +63,8 @@ pub(crate) struct Entry {
     reference: String,
     #[serde(default)]
     renewal: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    links: Option<Vec<InsuranceLink>>,
     #[serde(default)]
     offline: bool,
     #[serde(default)]
@@ -51,13 +82,20 @@ impl Entry {
                 .unwrap_or(&self.number)
                 .bytes()
                 .all(|c| c.is_ascii_digit() || b" ()-.".contains(&c));
+        let links = self.links.as_deref().unwrap_or_default();
         let valid_kind = match self.kind {
-            Kind::Contact => valid_number && self.reference.is_empty() && self.renewal.is_empty(),
+            Kind::Contact => {
+                links.is_empty()
+                    && valid_number
+                    && self.reference.is_empty()
+                    && self.renewal.is_empty()
+            }
             Kind::Insurance => {
                 !self.family
                     && !self.offline
                     && (valid_number || self.number.is_empty())
-                    && self.note.is_empty()
+                    && links.len() <= 8
+                    && links.iter().all(InsuranceLink::valid)
             }
         };
         if !valid_kind
@@ -112,7 +150,10 @@ pub(super) async fn run(
             .fetch_optional(&mut *tx)
             .await?;
             let current = match old {
-                Some(previous) => {
+                Some(Json(previous)) => {
+                    if entry.links.is_none() {
+                        entry.links = previous.links;
+                    }
                     previous.revision == entry.revision && previous.kind == entry.kind
                 }
                 None => entry.revision == 0,
@@ -120,6 +161,7 @@ pub(super) async fn run(
             if !current {
                 return Err(Error::Conflict("emergency entry changed"));
             }
+            entry.links = entry.links.filter(|links| !links.is_empty());
             entry.revision += 1;
             sqlx::query(
                 "INSERT INTO household_emergency(household_id,id,entry) VALUES ($1,$2,$3)
@@ -168,4 +210,49 @@ pub(super) async fn run(
     }
     tx.commit().await?;
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_online_insurance_accepts_assistance_links() {
+        let mut policy: Entry = serde_json::from_value(json!({
+            "id": Uuid::nil(), "revision": 0, "kind": "insurance",
+            "name": "Insurer", "purpose": "Car", "number": "2025550142",
+            "note": "Have your policy number ready",
+            "links": [{"label": "Help", "url": "https://example.org/help?lang=sv#start"}]
+        }))
+        .unwrap();
+        assert!(policy.validate().is_ok());
+        policy.offline = true;
+        assert!(policy.validate().is_err());
+        policy.offline = false;
+        policy.kind = Kind::Contact;
+        assert!(policy.validate().is_err());
+    }
+
+    #[test]
+    fn reject_unsafe_insurance_destinations() {
+        for url in [
+            "http://example.org",
+            "javascript:alert(1)",
+            "https:///help",
+            "https://example.org@other.org",
+            "https://user:pass@example.org",
+            "https://example.org\n.evil",
+            r"https://example.org\@other.org",
+            "https://%65xample.org",
+        ] {
+            assert!(
+                !InsuranceLink {
+                    label: String::new(),
+                    url: url.into()
+                }
+                .valid(),
+                "{url}"
+            );
+        }
+    }
 }

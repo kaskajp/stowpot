@@ -1,7 +1,7 @@
 use super::{
     Actor, Edit, Error, PgPool, Planner, PlannerEvents, Postgres, Role, Transaction, Uuid, Value,
 };
-use chrono::{Datelike, NaiveDate};
+use chrono::{Datelike, Months, NaiveDate};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::types::Json;
@@ -36,11 +36,79 @@ pub(crate) struct Car {
     person: Option<Uuid>,
     next_date: Option<NaiveDate>,
     next_mileage: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inspection_date: Option<NaiveDate>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inspection_months: Option<u8>,
     archived: bool,
     history: Vec<Service>,
 }
 
+#[derive(Clone, Copy)]
+enum Reminder {
+    Service,
+    Inspection,
+}
+
+impl Reminder {
+    fn task(self, service_id: Uuid) -> Uuid {
+        match self {
+            Self::Service => service_id,
+            Self::Inspection => Uuid::new_v5(&service_id, b"inspection"),
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Service => "Service",
+            Self::Inspection => "Inspection",
+        }
+    }
+
+    fn due(self, car: &Car) -> Option<NaiveDate> {
+        if car.archived {
+            return None;
+        }
+        match self {
+            Self::Service => car.next_date,
+            Self::Inspection => {
+                let months = car.inspection_months.filter(|m| *m > 0)?;
+                car.inspection_date?
+                    .checked_sub_months(Months::new(months.into()))
+            }
+        }
+    }
+
+    fn changed(self, car: &Car, old: Option<&Car>) -> bool {
+        let due = self.due(car);
+        due != old.and_then(|c| self.due(c))
+            || (due.is_some() && old.is_some_and(|c| c.name != car.name || c.person != car.person))
+    }
+}
+
 impl Car {
+    fn normalize_inspection(&mut self, old: Option<&Car>) -> Result<(), Error> {
+        // Earlier clients omit both fields on service updates. An explicit zero clears the reminder.
+        if self.inspection_date.is_none() && self.inspection_months.is_none() {
+            self.inspection_date = old.and_then(|c| c.inspection_date);
+            self.inspection_months = old.and_then(|c| c.inspection_months);
+        }
+        let months = self.inspection_months.unwrap_or(0);
+        if months > 2 || (months > 0 && self.inspection_date.is_none()) {
+            return Err(Error::Invalid("invalid inspection reminder"));
+        }
+        if let Some(date) = self.inspection_date {
+            let first = date.checked_sub_months(Months::new(months.into()));
+            if date.year() > 9999 || first.is_none_or(|day| day.year() < 1) {
+                return Err(Error::Invalid("invalid inspection date"));
+            }
+            self.inspection_months = Some(months);
+        } else {
+            self.inspection_months = None;
+        }
+        Ok(())
+    }
+
     fn validate(&self, old: Option<&Car>) -> Result<(), Error> {
         if self.revision != old.map_or(0, |car| car.revision) {
             return Err(Error::Conflict("car changed"));
@@ -77,34 +145,26 @@ impl Car {
         Ok(())
     }
 
-    fn due(&self) -> Option<NaiveDate> {
-        self.next_date.filter(|_| !self.archived)
-    }
-
-    fn reminder_changed(&self, old: Option<&Car>) -> bool {
-        if self.due() != old.and_then(Car::due) {
-            return true;
-        }
-        self.due().is_some() && old.is_some_and(|c| c.name != self.name || c.person != self.person)
-    }
-
-    fn update_task(&self, plan: &mut Value, task: Uuid, old: Option<&Car>) -> Result<(), Error> {
-        let version = plan["schemaVersion"]
-            .as_u64()
-            .ok_or(Error::Invalid("missing planner version"))?;
+    fn update_task(
+        &self,
+        plan: &mut Value,
+        task: Uuid,
+        reminder: Reminder,
+        old: Option<&Car>,
+    ) -> Result<(), Error> {
         let tasks = plan["tasks"]
             .as_array_mut()
             .ok_or(Error::Invalid("missing planner tasks"))?;
         let index = tasks
             .iter()
             .position(|t| t["id"].as_str().and_then(|s| Uuid::parse_str(s).ok()) == Some(task));
-        let Some(day) = self.due() else {
+        let Some(day) = reminder.due(self) else {
             if let Some(i) = index {
                 tasks.remove(i);
             }
             return Ok(());
         };
-        let mut row = json!({"id":task.to_string().to_uppercase(),"title":format!("Service · {}",self.name),
+        let mut row = json!({"id":task.to_string().to_uppercase(),"title":format!("{} · {}",reminder.title(), self.name),
             "kind":"reminder","dueDay":{"year":day.year(),"month":day.month(),"day":day.day()}});
         if let Some(person) = self.person {
             let id = person.to_string().to_uppercase();
@@ -118,7 +178,7 @@ impl Car {
                     row[key] = value.clone();
                 }
             }
-            if old.and_then(Car::due) == Some(day) {
+            if old.and_then(|c| reminder.due(c)) == Some(day) {
                 if let Some(done) = existing.get("completedAt") {
                     row["completedAt"] = done.clone();
                 }
@@ -129,10 +189,6 @@ impl Car {
             tasks[i] = row;
         } else {
             tasks.push(row);
-        }
-        plan["schemaVersion"] = json!(version.max(3));
-        if serde_json::to_vec(plan)?.len() > 96 * 1024 - 128 {
-            return Err(Error::TooLarge);
         }
         Ok(())
     }
@@ -189,6 +245,7 @@ pub(super) async fn run(
     let old = previous.as_ref().map(|(record, _)| &record.0);
     car.name = car.name.trim().to_owned();
     car.validate(old)?;
+    car.normalize_inspection(old)?;
     super::people::person_name(&mut tx, home, Role::Adult, car.person).await?;
     car.revision += 1;
     let value = serde_json::to_value(&car)?;
@@ -206,7 +263,11 @@ pub(super) async fn run(
     .bind(&value)
     .execute(&mut *tx)
     .await?;
-    if car.reminder_changed(old) {
+    let changes = [Reminder::Service, Reminder::Inspection]
+        .into_iter()
+        .filter(|r| r.changed(&car, old));
+    let mut changes = changes.peekable();
+    if changes.peek().is_some() {
         let plan: Planner =
             sqlx::query_as("SELECT revision, planner FROM households WHERE id=$1 FOR UPDATE")
                 .bind(home)
@@ -218,7 +279,16 @@ pub(super) async fn run(
                 "categoryMemory": {}, "shoppingAdditions": []
             })
         });
-        car.update_task(&mut planner, task, old)?;
+        let version = planner["schemaVersion"]
+            .as_u64()
+            .ok_or(Error::Invalid("missing planner version"))?;
+        for reminder in changes {
+            car.update_task(&mut planner, reminder.task(task), reminder, old)?;
+        }
+        planner["schemaVersion"] = json!(version.max(3));
+        if serde_json::to_vec(&planner)?.len() > 96 * 1024 - 128 {
+            return Err(Error::TooLarge);
+        }
         super::save_planner(
             tx,
             home,
@@ -233,4 +303,47 @@ pub(super) async fn run(
         tx.commit().await?;
     }
     Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scheduled() -> Car {
+        serde_json::from_value(json!({
+            "id": Uuid::now_v7(), "revision": 1, "name": "Blue", "make": "", "model": "",
+            "registration": "", "unit": "km", "archived": false, "history": [],
+            "inspectionDate": "2030-03-31", "inspectionMonths": 1
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn omitted_inspection_preserves_schedule_but_explicit_clear_removes_it() {
+        let old = scheduled();
+        let mut fields = serde_json::to_value(&old).unwrap();
+        let map = fields.as_object_mut().unwrap();
+        map.remove("inspectionDate");
+        map.remove("inspectionMonths");
+        let mut legacy: Car = serde_json::from_value(fields.clone()).unwrap();
+        legacy.normalize_inspection(Some(&old)).unwrap();
+        assert_eq!(legacy.inspection_date, old.inspection_date);
+        assert!(!Reminder::Inspection.changed(&legacy, Some(&old)));
+
+        fields["inspectionMonths"] = json!(0);
+        let mut cleared: Car = serde_json::from_value(fields).unwrap();
+        cleared.normalize_inspection(Some(&old)).unwrap();
+        assert!(Reminder::Inspection.changed(&cleared, Some(&old)));
+        assert_eq!(cleared.inspection_date, None);
+    }
+
+    #[test]
+    fn invalid_inspection_reminders_are_rejected() {
+        let mut car = scheduled();
+        car.inspection_months = Some(3);
+        assert!(car.normalize_inspection(None).is_err());
+        car.inspection_months = Some(2);
+        car.inspection_date = None;
+        assert!(car.normalize_inspection(None).is_err());
+    }
 }

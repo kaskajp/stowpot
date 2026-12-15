@@ -5,6 +5,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
+mod preview;
+
 const MAX_FILE: usize = 8 * 1024 * 1024;
 const FIELDS: &[&str] = &[
     "name",
@@ -47,6 +49,11 @@ pub(crate) enum Command {
         revision: i64,
         name: String,
         data: String,
+    },
+    Preview {
+        id: Uuid,
+        digest: String,
+        size: preview::Size,
     },
     Download {
         id: Uuid,
@@ -191,20 +198,21 @@ pub(super) async fn run(
             }
             id
         }
+        Command::Preview { id, digest, size } => {
+            // Bound queued originals as well as running decoders.
+            static QUEUE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(12);
+            let _slot = QUEUE.try_acquire().map_err(|_| Error::UploadBusy)?;
+            let bytes = attachment(&mut tx, home, id, digest).await?;
+            tx.commit().await?;
+            let jpeg = preview::render(&bytes, size).await?;
+            return Ok(json!({"data": STANDARD.encode(jpeg)}));
+        }
         Command::Download { id, digest } => {
-            let bytes: Vec<u8> = sqlx::query_scalar(
-                "SELECT content FROM household_inventory_files
-                 WHERE household_id=$1 AND item_id=$2 AND digest=$3",
-            )
-            .bind(home)
-            .bind(id)
-            .bind(digest)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or(Error::NotFound)?;
+            let bytes = attachment(&mut tx, home, id, digest).await?;
             return Ok(json!({"data":STANDARD.encode(bytes)}));
         }
     };
+
     let item: Value = sqlx::query_scalar(
         "SELECT item FROM household_inventory_records i WHERE i.household_id=$1 AND i.id=$2",
     )
@@ -214,4 +222,22 @@ pub(super) async fn run(
     .await?;
     tx.commit().await?;
     Ok(item)
+}
+
+async fn attachment(
+    tx: &mut Transaction<'_, Postgres>,
+    home: Uuid,
+    id: Uuid,
+    digest: String,
+) -> Result<Vec<u8>, Error> {
+    sqlx::query_scalar(
+        "SELECT content FROM household_inventory_files
+                 WHERE household_id=$1 AND item_id=$2 AND digest=$3",
+    )
+    .bind(home)
+    .bind(id)
+    .bind(digest)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(Error::NotFound)
 }

@@ -1,5 +1,7 @@
 # Stowpot Python SDK
 
+[Stowpot CMS](https://stowpot.com/) · [SDK guide](https://stowpot.com/docs/sdks#python) · [REST API reference](https://stowpot.com/docs/rest-api)
+
 Use Python 3.10 or later. Install the SDK from PyPI with `pip install stowpot`.
 
 ```python
